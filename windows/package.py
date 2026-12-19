@@ -56,7 +56,7 @@ def main():
     stage.replace(output)
     with output.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    output.with_suffix(".sha256").write_text(f"{digest}  {output.name}\n", encoding="ascii")
+    output.with_suffix(".sha256").write_text(f"{digest}  {output.name}\n", encoding="ascii", newline="\n")
     print(f"{output}  {output.stat().st_size / 2**20:.1f} MiB\n{digest}")
 
 

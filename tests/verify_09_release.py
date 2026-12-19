@@ -27,7 +27,7 @@ def package_patch():
             z.write(ROOT / f"docs/lab-{number}.md", f"{PATCH.stem}/docs/lab-{number}.md")
         z.write(ROOT / "docs/update-09.md", f"{PATCH.stem}/README.md")
     digest = hashlib.sha256(PATCH.read_bytes()).hexdigest()
-    PATCH.with_suffix(".sha256").write_text(f"{digest}  {PATCH.name}\n", encoding="ascii")
+    PATCH.with_suffix(".sha256").write_text(f"{digest}  {PATCH.name}\n", encoding="ascii", newline="\n")
 
 
 def check_build(platform):

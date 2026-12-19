@@ -103,7 +103,7 @@ def build(arch):
             raise ValueError(bad)
     temp.replace(output)
     sha = digest(output)
-    output.with_suffix(".sha256").write_text(f"{sha}  {output.name}\n", encoding="ascii")
+    output.with_suffix(".sha256").write_text(f"{sha}  {output.name}\n", encoding="ascii", newline="\n")
     print(f"{output.name}  {output.stat().st_size / 2**20:.1f} MiB  {sha}")
 
 
