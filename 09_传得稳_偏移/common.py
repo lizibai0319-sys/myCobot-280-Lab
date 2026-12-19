@@ -3,6 +3,9 @@ import csv
 import json
 import os
 import sys
+
+# Embedded Python ignores PYTHONPATH. Load lab_control from this installation.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import time
 
 import cv2

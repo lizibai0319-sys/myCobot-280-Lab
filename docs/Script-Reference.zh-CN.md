@@ -57,7 +57,7 @@
 | `07_手眼标定/capture_handeye/probe_detect.py` / `debug_tags.py` | 检测链路体检、采集图片质检脚本 |
 | `07_手眼标定/apriltag_handeye/` | C++ 工程：`bash setup.sh` 编译 `build/detect`、`build/pose`、`build/solve`；配置在 `config/camera_board.ini` |
 
-## 08/09/10/11 课题脚本（按课题分目录，每个目录自包含）
+## 08/09/10/11 课题脚本（按课题分目录，运动控制共用同级 lab_control 目录）
 | 目录 | 课题 | 脚本 / 状态 |
 |---|---|---|
 | `08_抓得准_比例尺/` | 抓得准：多高度比例尺 k | `scale_k.py`（`probe` / `measure` / `analyze`），详见目录内 README |

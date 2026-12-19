@@ -66,3 +66,14 @@ The archive, native library architectures and dependency set were checked on the
 Select **只读诊断与试算** for a read-only report and inverse kinematics check. It requires only the robot serial connection. **只到观察位** moves the arm to the observation pose without using a camera or gripper. From home, expect the arm to bend and the wrist to rotate substantially. Check the entire path and cable slack before confirming. Keep the gripper empty and a physical cutoff accessible.
 
 **偏移抓取实验** starts a full trial. Defaults are speed 10, one trial and zero offset. Verify the actual grasp height first. After the arm settles, check the preview and confirm the block placement before gripper calibration. If the controller acknowledges a command but the arm stays still, the program requests a stop after three seconds. Do not repeatedly retry. Keep the log showing the planned and measured positions for troubleshooting.
+
+## Experiments 08–11
+
+Keep the shared `lab_control` folder next to the numbered folders. Automatic trials check the observation pose before opening the camera. A communication or positioning fault cancels the remaining moves. Inspect any held object before attempting recovery.
+
+- **08** uses a green block to measure image scale at different heights. **绿色目标检测** uses the camera only. For **采集比例尺**, verify clearance at the lowest height, especially with a gripper attached.
+- **09** tests grasping with different lateral offsets. See the startup instructions above.
+- **10** compares alignment gains and joint or linear control with a green block. It does not grasp.
+- **11** uses orange fruit. **手动定位抓取** starts in manual mode. X requests the switch to automatic grasping after checking the last jog. **金桔抓取实验** starts at the observation pose. Verify grasp height first.
+
+Use **离线分析** in the corresponding experiment after data collection. It reads that experiment's CSV files without connecting to hardware.

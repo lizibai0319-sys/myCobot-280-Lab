@@ -58,6 +58,10 @@ import numpy as np
 import cv2
 
 import common
+from lab_control import grasp
+from lab_control.gripper import read_gripper, calibrate_gripper, gripper_set
+from lab_control import motion, robot_link
+from lab_control.motion import move_to
 
 DEFAULT_OBJECT = "金桔"
 
@@ -505,21 +509,11 @@ class ManualJogger:
         now = time.time()
         if not force and now - self._last_send < self.min_interval:
             return False
-        try:
-            self.mc.clear_error_information()
-            self.mc.send_angles([round(v, 2) for v in self.target], self.speed)
-        except Exception as exc:
-            self._pending = False
-            common.log("[警告] 点动下发失败：%s" % exc)
-            return False
+        robot_link.motion_state(self.mc)
+        if self.mc.send_angles([round(v, 2) for v in self.target], self.speed) != 1:
+            raise RuntimeError("点动应答无效")
         self._last_send = now
         self._pending = False
-        try:
-            err = self.mc.get_error_information()
-            if err:
-                common.log("[点动] 机械臂错误码：%s" % err)
-        except Exception:
-            pass
         return True
 
 
@@ -534,20 +528,24 @@ def wait_still_ui(mc, cap, win, timeout=8.0, status="settling..."):
         timeout —— 最长等待（秒）
         status  —— 画面状态文字
     返回:
-        True 已停稳 / False 超时
+        返回稳定的实测六轴角度，超时抛出异常
     """
-    end = time.time() + float(timeout)
-    while time.time() < end:
-        try:
-            moving = mc.is_moving()
-        except Exception:
-            moving = 0
-        if moving in (0, -1):
-            return True
+    end = time.monotonic() + float(timeout)
+    samples = []
+    while time.monotonic() < end:
+        if robot_link.motion_state(mc):
+            samples.clear()
+        else:
+            actual = robot_link.vector(mc.get_angles(), "关节角")
+            if samples and max(abs(a-b) for a,b in zip(actual, samples[0])) > 0.5:
+                samples.clear()
+            samples.append(actual)
+            if len(samples) >= 3:
+                return actual
         if win is not None:
             win.pump(cap, status)
-        time.sleep(0.03)
-    return False
+        time.sleep(0.10)
+    raise RuntimeError("点动未停稳，禁止切到自动抓取")
 
 
 def manual_jog_until_x(mc, cap, win, args, jogger):
@@ -572,12 +570,7 @@ def manual_jog_until_x(mc, cap, win, args, jogger):
                "    x = 解除手动并自动抓取（保持 %.1f s）  p = 打印状态" % args.hold_time)
     common.log("[手动] 先点一下图像窗口让它有焦点；金桔在视野内即可（不必居中），按 x 交回自动控制")
     while True:
-        try:
-            frame = common.grab_frame(cap, discard=1)
-        except RuntimeError as exc:
-            common.log("[警告] %s" % exc)
-            time.sleep(0.05)
-            continue
+        frame = common.grab_frame(cap, discard=1)
         det = common.detect_kumquat(frame)
         status = ("MANUAL q/a J1 w/s J2 e/d J3 r/f J4 t/g J5 y/h J6  [x] auto  "
                   + ("kumquat OK" if det is not None else "no kumquat"))
@@ -588,7 +581,7 @@ def manual_jog_until_x(mc, cap, win, args, jogger):
                 return True
             if char == "p":
                 try:
-                    cur = common.read_coords(mc)
+                    cur = robot_link.read_coords(mc)
                 except Exception as exc:
                     cur = "读不到(%s)" % exc
                 try:
@@ -641,60 +634,6 @@ def capture_kumquat(cap, settle=0.12, tries=5, stable_px=3.0):
     return frame, det
 
 
-def move_to(mc, target, args, label, mode=1, tries=2, fallback=True,
-            pos_tol=5.0, ang_tol=3.0):
-    """
-    移动到目标，失败重试；仍失败时可用关节运动兜底一次。
-
-    参数:
-        mc       —— MyCobot280
-        target   —— [x, y, z, rx, ry, rz]
-        args     —— 命令行参数（speed/settle/move_timeout）
-        label    —— 日志前缀
-        mode     —— 1 直线 / 0 关节
-        tries    —— 尝试次数
-        fallback —— 直线失败后是否允许关节运动兜底（竖直下降/抬起时关掉，防走弧线）
-        pos_tol  —— 到位位置容差（mm），默认 5mm；对中移动传 1.5mm
-        ang_tol  —— 到位姿态容差（度）
-    返回:
-        (是否到位 bool, 实际坐标 或 None)
-    """
-    actual = None
-    for attempt in range(1, max(1, int(tries)) + 1):
-        try:
-            ok = common.move_coords(mc, target, args.speed, mode, args.move_timeout,
-                                    pos_tol=pos_tol, ang_tol=ang_tol)
-        except Exception as exc:
-            common.log("[%s] 移动异常：%s" % (label, exc))
-            ok = 0
-        time.sleep(args.settle)
-        try:
-            actual = common.read_coords(mc)
-        except Exception:
-            actual = None
-        if ok and actual is not None:
-            pos_err, ang_err = common.pose_error(actual, target)
-            if pos_err <= pos_tol and ang_err <= ang_tol:
-                return True, actual
-        if attempt < tries:
-            common.log("[%s] 第 %d 次未到位，重试…" % (label, attempt))
-    if not fallback:
-        return False, actual
-    # 兜底：关节运动
-    try:
-        common.move_coords(mc, target, args.speed, 0, max(args.move_timeout, 10.0),
-                           pos_tol=pos_tol, ang_tol=ang_tol)
-        time.sleep(args.settle)
-        actual = common.read_coords(mc)
-        pos_err, ang_err = common.pose_error(actual, target)
-        if pos_err <= pos_tol and ang_err <= ang_tol:
-            return True, actual
-        return False, actual
-    except Exception:
-        return False, None
-
-
-# --------------------------------------------------------------------------
 # 夹爪与几何
 # --------------------------------------------------------------------------
 
@@ -741,81 +680,6 @@ def tcp_offset_xy(cfg, args):
     return float(v[0]), float(v[1])
 
 
-def read_gripper(mc):
-    """
-    读夹爪开口值；读不到返回 None。
-
-    参数:
-        mc —— MyCobot280
-    返回:
-        float 或 None
-    说明:
-        本机夹爪读数范围约 0~100；这台夹爪是“越闭合读数越小”
-        （空夹全闭≈2，张开≈100），具体方向由 calibrate_gripper() 实测判定。
-    """
-    try:
-        v = mc.get_gripper_value()
-    except Exception:
-        return None
-    try:
-        v = float(v)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(v) or v < -0.5 or v > 105:
-        return None
-    return v
-
-
-def gripper_set(mc, flag, speed, wait=1.1):
-    """
-    张开（flag=0）或闭合（flag=1）夹爪，并等待动作完成。
-
-    参数:
-        mc    —— MyCobot280
-        flag  —— 0 张开 / 1 闭合
-        speed —— 夹爪速度 1~100
-        wait  —— 动作后等待秒数
-    返回:
-        无
-    """
-    try:
-        mc.set_gripper_state(int(flag), int(speed))
-    except Exception as exc:
-        common.log("[警告] 夹爪指令失败：%s" % exc)
-    time.sleep(max(0.8, float(wait)))
-
-
-def calibrate_gripper(mc, args):
-    """
-    实测夹爪张开值、空夹全闭值，并自动判定“越闭合读数变大还是变小”。
-
-    参数:
-        mc   —— MyCobot280
-        args —— 命令行参数（grip_speed）
-    返回:
-        dict {"open": 张开读数, "close": 空夹全闭读数, "decreasing": bool}
-        或 None（读不到夹爪数值）
-    说明:
-        本机实测空夹全闭≈2、张开≈100，所以 decreasing=True：
-        夹住物体时夹爪停在半路，读数比空夹全闭值明显大；
-        滑落时夹爪继续闭合，读数会向空夹全闭值回落。
-    """
-    gripper_set(mc, 0, args.grip_speed)
-    v_open = read_gripper(mc)
-    gripper_set(mc, 1, args.grip_speed)
-    v_close = read_gripper(mc)
-    gripper_set(mc, 0, args.grip_speed)
-    if v_open is None or v_close is None:
-        common.log("[夹爪] 读不到夹爪数值（get_gripper_value 无返回），"
-                   "将无法自动判断夹到/没碰到，只能靠最终重物判断")
-        return None
-    decreasing = v_close < v_open
-    common.log("[夹爪] 张开=%.0f，空夹全闭=%.0f → 闭合时读数%s（夹住物体时读数应%s空夹全闭值）"
-               % (v_open, v_close, "变小" if decreasing else "变大",
-                  "大于" if decreasing else "小于"))
-    return {"open": v_open, "close": v_close, "decreasing": decreasing}
-
-
 def calibrate_view(mc, cap, args, cfg, win=None):
     """
     在观察位粗测：像素↔毫米比例，以及 X/Y 移动对应图像方向的正负号。
@@ -839,9 +703,7 @@ def calibrate_view(mc, cap, args, cfg, win=None):
         RuntimeError —— 观察位看不到金桔 / 像素变化太小
     """
     base = observation_pose(args)
-    ok, c0 = move_to(mc, base, args, "观察位", mode=0)
-    if not ok or c0 is None:
-        raise RuntimeError("机械臂无法到达观察位，检查 --obs-z/--base-x/--base-y/--rx/--ry/--rz")
+    c0 = motion.verify_observation(mc, base)
     frame0, det0 = capture_kumquat(cap)
     if win is not None:
         win.show(frame0, det0, "calib: base")
@@ -853,10 +715,10 @@ def calibrate_view(mc, cap, args, cfg, win=None):
     probe = float(args.probe_mm)
     # +X
     tgt = pose_at(c0[0] + probe, c0[1], c0[2], args)
-    ok, _ = move_to(mc, tgt, args, "粗测+X", mode=1)
-    frame_x, detx = capture_kumquat(cap) if ok else (None, None)
+    move_to(mc, tgt, args, "粗测+X", mode=1)
+    frame_x, detx = capture_kumquat(cap)
     move_to(mc, pose_at(c0[0], c0[1], c0[2], args), args, "回位", mode=1)
-    if win is not None and ok:
+    if win is not None:
         win.show(frame_x, detx, "calib: +X %.1fmm" % probe)
     if detx is None:
         raise RuntimeError("+X 走 %.1f mm 后看不到金桔（太靠边或移动方向异常）；先把金桔放画面中央" % probe)
@@ -868,10 +730,10 @@ def calibrate_view(mc, cap, args, cfg, win=None):
 
     # +Y
     tgt = pose_at(c0[0], c0[1] + probe, c0[2], args)
-    ok, _ = move_to(mc, tgt, args, "粗测+Y", mode=1)
-    frame_y, dety = capture_kumquat(cap) if ok else (None, None)
+    move_to(mc, tgt, args, "粗测+Y", mode=1)
+    frame_y, dety = capture_kumquat(cap)
     move_to(mc, pose_at(c0[0], c0[1], c0[2], args), args, "回位", mode=1)
-    if win is not None and ok:
+    if win is not None:
         win.show(frame_y, dety, "calib: +Y %.1fmm" % probe)
     if dety is None:
         raise RuntimeError("+Y 走 %.1f mm 后看不到金桔；先把金桔放画面中央" % probe)
@@ -914,7 +776,7 @@ def align_over_object(mc, cap, args, scale, cfg, label="对中", win=None):
     cam = cfg["camera"]
     tu, tv = float(cam["cx"]), float(cam["cy"])
     tol = float(args.align_tol)
-    pose = common.read_coords(mc)
+    pose = robot_link.read_coords(mc)
     last = None
     for it in range(1, int(args.align_iters) + 1):
         frame, det = capture_kumquat(cap)
@@ -942,20 +804,9 @@ def align_over_object(mc, cap, args, scale, cfg, label="对中", win=None):
         dx = max(-lim, min(lim, dx))
         dy = max(-lim, min(lim, dy))
         tgt = pose_at(pose[0] + dx, pose[1] + dy, pose[2], args)
-        ok, actual = move_to(mc, tgt, args, label, mode=1, tries=2,
-                             fallback=True, pos_tol=ALIGN_POS_TOL)
-        if actual is None:
-            common.log("[%s] 对中移动失败（读不到坐标）" % label)
-            return None
-        if not ok:
-            common.log("[%s] 这一步未完全到位，用实际坐标继续" % label)
-        pose = actual
-        time.sleep(0.15)
-    if last is not None and abs(last[2]) <= tol * 2 and abs(last[3]) <= tol * 2:
-        common.log("[%s] 接近对准（误差 (%.2f, %.2f) px），按收敛处理"
-                   % (label, last[2], last[3]))
-        return {"ok": True, "u": last[0], "v": last[1],
-                "u_err": last[2], "v_err": last[3], "pose": pose, "iter": int(args.align_iters)}
+        if it == int(args.align_iters):
+            break
+        pose = move_to(mc, tgt, args, label, mode=1, pos_tol=ALIGN_POS_TOL)
     common.log("[%s] 未收敛：最后误差 (%s)" % (label, last))
     return None
 
@@ -964,235 +815,10 @@ def align_over_object(mc, cap, args, scale, cfg, label="对中", win=None):
 # 单次抓取试验
 # --------------------------------------------------------------------------
 
-def contact_judge(g_close, grip, margin):
-    """
-    判断闭合夹爪后是否夹到了物体。
-
-    参数:
-        g_close —— 闭合后读到的夹爪值（可为 None）
-        grip    —— calibrate_gripper() 结果（可为 None）
-        margin  —— 夹住时读数与空夹全闭值至少要差的量
-    返回:
-        (是否夹到 bool, 说明文字)
-    说明:
-        夹住物体时夹爪被挡住停在半路：
-        闭合读数变小型 → 读数 > 空夹全闭值 + margin 算夹到；
-        闭合读数变大型 → 读数 < 空夹全闭值 - margin 算夹到。
-    """
-    if g_close is None or grip is None:
-        return True, "夹爪数值读不到，未判没碰到"
-    gap = (g_close - grip["close"]) if grip["decreasing"] else (grip["close"] - g_close)
-    hit = gap >= float(margin)
-    return hit, "闭合值 %.0f（空夹全闭 %.0f，差 %+.0f）" % (g_close, grip["close"], gap)
-
-
-def slip_judge(g_close, g_vals, grip, slip_delta):
-    """
-    根据保持期间夹爪读数变化判断是否滑落。
-
-    参数:
-        g_close    —— 刚闭合时的读数（可为 None）
-        g_vals     —— 保持期间读到的读数列表
-        grip       —— calibrate_gripper() 结果（可为 None）
-        slip_delta —— 读数往全闭方向变超过该值算滑落
-    返回:
-        (滑落 bool, drift float 或 None)
-    说明:
-        滑落时物体离开手指，夹爪继续合拢：闭合读数变小型读数下降，
-        闭合读数变大型读数上升；drift 统一取“往全闭方向的偏移量”。
-    """
-    if g_close is None or not g_vals or grip is None:
-        return False, None
-    if grip["decreasing"]:
-        drift = g_close - min(g_vals)
-    else:
-        drift = max(g_vals) - g_close
-    return drift > float(slip_delta), drift
-
-
 def run_one_trial(mc, cap, args, scale, cfg, grip, object_name, offset_mm, trial_id, win=None):
-    """
-    做一次完整抓取试验，返回一行 CSV 字典。
-
-    参数:
-        mc          —— MyCobot280
-        cap         —— 相机
-        args        —— 命令行参数
-        scale       —— calibrate_view() 结果（像素↔毫米、方向符号）
-        cfg         —— 标定数据
-        grip        —— calibrate_gripper() 结果（可为 None）
-        object_name —— 物体名（写入 object_type）
-        offset_mm   —— 设定偏移（mm），默认 0
-        trial_id    —— 试验编号
-        win         —— MeasureView 或 None（有则在各步骤刷新预览窗口）
-    返回:
-        row 字典（FIELDS 各列），并已回到观察位
-    说明:
-        失败也返回行（success=0，failure_mode 写原因），不丢数据。
-    """
-    row = {k: "" for k in FIELDS}
-    now = time.strftime("%Y-%m-%d %H:%M:%S")
-    row.update({
-        "trial_id": trial_id, "student_id": "", "object_type": object_name,
-        "height_z": common.fmt_num(args.grasp_z, 1), "bias_or_gain_setting": common.fmt_num(offset_mm, 1),
-        "success": 0, "damage": 0, "notes": "", "date": now,
-        "bias_set_mm": common.fmt_num(offset_mm, 1), "bias_axis": args.bias_axis,
-        "grasp_z_cmd": common.fmt_num(args.grasp_z, 1), "lift_mm": common.fmt_num(args.lift_mm, 1),
-        "hold_time_s": common.fmt_num(args.hold_time, 1),
-    })
-    if grip is not None:
-        row["grip_open_value"] = common.fmt_num(grip["open"], 0)
-        row["grip_empty_value"] = common.fmt_num(grip["close"], 0)
-    obs = observation_pose(args)
-
-    def back_to_obs():
-        """先竖直抬到观察高度，再回到观察位；失败也尽量回观察位。"""
-        try:
-            cur = common.read_coords(mc)
-            up = pose_at(cur[0], cur[1], args.obs_z, args)
-            if move_to(mc, up, args, "收尾抬升", mode=1, tries=1, fallback=False)[0]:
-                move_to(mc, obs, args, "回观察位", mode=1, tries=1)[0]
-                return
-        except Exception:
-            pass
-        try:
-            move_to(mc, obs, args, "回观察位", mode=0)
-        except Exception:
-            pass
-
-    def finish(failure_mode="", notes=""):
-        """收尾：写失败类型/备注，先张开夹爪再尽力回到观察位。"""
-        if failure_mode:
-            row["failure_mode"] = failure_mode
-        if notes:
-            row["notes"] = notes
-        try:
-            gripper_set(mc, 0, args.grip_speed)
-        except Exception:
-            pass
-        back_to_obs()
-        if win is not None:
-            win.pump(cap, "trial %d  done  success=0" % trial_id)
-        return row
-
-    # 0) 确保在观察位
-    ok, _ = move_to(mc, obs, args, "观察位", mode=0)
-    if not ok:
-        return finish(FAIL_OTHER, "观察位移动失败")
-
-    # 1) 视觉对中
-    ali = align_over_object(mc, cap, args, scale, cfg,
-                            label="trial %d 对中" % trial_id, win=win)
-    if ali is None:
-        return finish(FAIL_OTHER, "视觉对中失败")
-    row["align_u"] = common.fmt_num(ali["u"], 1)
-    row["align_v"] = common.fmt_num(ali["v"], 1)
-    row["align_u_err"] = common.fmt_num(ali["u_err"], 2)
-    row["align_v_err"] = common.fmt_num(ali["v_err"], 2)
-    row["align_iter"] = ali["iter"]
-    align_pose = ali["pose"]
-
-    # 2) 由“相机对物体”换算到“夹爪中心对物体”，再加设定偏移（默认 0）
-    off_x, off_y = tcp_offset_xy(cfg, args)
-    center_x = align_pose[0] + off_x
-    center_y = align_pose[1] + off_y
-    bias = float(offset_mm)
-    if args.bias_axis == "x":
-        cmd_x, cmd_y = center_x + bias, center_y
-    else:
-        cmd_x, cmd_y = center_x, center_y + bias
-    row["center_x"] = common.fmt_num(center_x, 2)
-    row["center_y"] = common.fmt_num(center_y, 2)
-    row["cmd_x"] = common.fmt_num(cmd_x, 2)
-    row["cmd_y"] = common.fmt_num(cmd_y, 2)
-
-    # 3) 在观察高度移到夹爪中心 + 偏移处，再竖直下降到抓取高度
-    high = pose_at(cmd_x, cmd_y, args.obs_z, args)
-    if not move_to(mc, high, args, "trial %d 移上方" % trial_id, mode=1)[0]:
-        return finish(FAIL_OTHER, "移到抓取点上方失败")
-    grasp = pose_at(cmd_x, cmd_y, args.grasp_z, args)
-    if not move_to(mc, grasp, args, "trial %d 下降" % trial_id, mode=1, fallback=False)[0]:
-        return finish(FAIL_OTHER, "下降到抓取高度失败")
-    try:
-        g_actual = common.read_coords(mc)
-    except Exception:
-        g_actual = None
-    if g_actual is not None:
-        row["grasp_x"] = common.fmt_num(g_actual[0], 2)
-        row["grasp_y"] = common.fmt_num(g_actual[1], 2)
-        row["grasp_z_actual"] = common.fmt_num(g_actual[2], 2)
-        row["actual_bias_x"] = common.fmt_num(g_actual[0] - center_x, 2)
-        row["actual_bias_y"] = common.fmt_num(g_actual[1] - center_y, 2)
-    if win is not None:
-        win.pump(cap, "trial %d  grasp  bias %+.1fmm" % (trial_id, bias))
-
-    # 4) 闭合夹爪，读闭合值判断有没有夹到
-    gripper_set(mc, 1, args.grip_speed)
-    time.sleep(float(args.close_wait))
-    g_close = read_gripper(mc)
-    row["grip_close_value"] = "" if g_close is None else common.fmt_num(g_close, 0)
-    if win is not None:
-        win.pump(cap, "trial %d  close  g=%s" % (trial_id, "NA" if g_close is None else "%.0f" % g_close))
-    contact, contact_note = contact_judge(g_close, grip, args.contact_margin)
-    row["notes"] = contact_note
-    if not contact:
-        gripper_set(mc, 0, args.grip_speed)
-        return finish(FAIL_MISS, contact_note)
-
-    # 5) 抬高，保持 hold_time，看夹爪有没有继续闭合（滑落）
-    lift_z = args.grasp_z + float(args.lift_mm)
-    lift = pose_at(cmd_x, cmd_y, lift_z, args)
-    if not move_to(mc, lift, args, "trial %d 抬起" % trial_id, mode=1, fallback=False)[0]:
-        return finish(FAIL_OTHER, "抬升失败")
-    try:
-        l_actual = common.read_coords(mc)
-        if l_actual is not None:
-            row["lift_z_actual"] = common.fmt_num(l_actual[2], 2)
-    except Exception:
-        pass
-
-    # 抬升动作完成的瞬间先读一次作为“保持阶段”的基准：
-    # 闭合时读到的 g_close 可能在抬升途中就已经掉落了，不能直接拿它当保持起点。
-    g_lift = read_gripper(mc)
-    g_base = g_lift if g_lift is not None else g_close
-    hold_start = time.time()
-    g_vals = []
-    while True:
-        g_now = read_gripper(mc)
-        if g_now is not None:
-            g_vals.append(g_now)
-        if win is not None:
-            win.pump(cap, "trial %d  hold  g=%s"
-                     % (trial_id, "NA" if g_now is None else "%.0f" % g_now))
-        if time.time() - hold_start >= float(args.hold_time):
-            break
-        time.sleep(0.2)
-    g_end = g_vals[-1] if g_vals else None
-    row["grip_end_value"] = "" if g_end is None else common.fmt_num(g_end, 0)
-    slipped, drift = slip_judge(g_base, g_vals, grip, args.slip_delta)
-    if drift is not None:
-        row["grip_drift"] = common.fmt_num(drift, 1)
-
-    if slipped:
-        gripper_set(mc, 0, args.grip_speed)
-        return finish(FAIL_SLIP, "抬升/保持期间夹爪向闭合方向变化 %.1f（从 %.0f 到 %.0f）"
-                      % (drift, g_base, g_end))
-
-    # 6) 成功：下降放回原处、张开、抬起、回观察位
-    row["success"] = 1
-    row["failure_mode"] = ""
-    row["notes"] = (row["notes"] + "；" if row["notes"] else "") + "夹住并保持 %.1f s" % args.hold_time
-    back = pose_at(cmd_x, cmd_y, args.grasp_z, args)
-    if move_to(mc, back, args, "trial %d 放回" % trial_id, mode=1, fallback=False)[0]:
-        gripper_set(mc, 0, args.grip_speed)
-        time.sleep(float(args.release_wait))
-        back_to_obs()
-    else:
-        back_to_obs()
-        row["notes"] += "；放回时未到位"
-    if win is not None:
-        win.pump(cap, "trial %d  done  OK" % trial_id)
-    return row
+    return grasp.run_one_trial(mc, cap, args, scale, cfg, grip, object_name, offset_mm,
+                               trial_id, win, fields=FIELDS, student="",
+                               align=align_over_object, compensate=tcp_offset_xy, fmt_num=common.fmt_num)
 
 
 def wait_object_placed(cap, win, label="probe"):
@@ -1247,7 +873,8 @@ def wait_object_placed(cap, win, label="probe"):
 # 子命令
 # --------------------------------------------------------------------------
 
-def cmd_probe(args):
+@robot_link.controlled
+def cmd_probe(args, mc):
     """
     probe：连接机械臂 -> 观察位 -> 测夹爪开合值 -> 测像素方向和比例 -> 视觉对中，
     不下降到抓取高度、不抓取。用来确认识别、夹爪、偏置方向都正常。
@@ -1263,12 +890,10 @@ def cmd_probe(args):
     except (FileNotFoundError, ValueError) as exc:
         common.log("[错误] %s" % exc)
         return 1
-    try:
-        mc = common.connect_robot(args.port, args.baud)
-    except Exception as exc:
-        common.log("[错误] %s" % exc)
-        return 1
-    common.prepare_robot(mc)
+    if read_gripper(mc) is None:
+        raise RuntimeError("夹爪读数无效，已取消")
+    robot_link.prepare_robot(mc)
+    move_to(mc, observation_pose(args), args, "观察位", mode=0, observation=True)
     cap = None
     win = None
     try:
@@ -1278,11 +903,10 @@ def cmd_probe(args):
         win = MeasureView()
         if win.enabled:
             common.log("[预览] 已打开：蓝框=金桔，红点=中心，黄十字=画面中心")
-        gripper_set(mc, 0, args.grip_speed)
-        move_to(mc, observation_pose(args), args, "观察位", mode=0)
         if not wait_object_placed(cap, win, "probe"):
             common.log("[取消] 已退出 probe")
             return 1
+        motion.verify_observation(mc, observation_pose(args))
         grip = calibrate_gripper(mc, args)
         scale = calibrate_view(mc, cap, args, cfg, win=win)
         off_x, off_y = tcp_offset_xy(cfg, args)
@@ -1302,24 +926,16 @@ def cmd_probe(args):
         if win.enabled:
             common.log("[预览] 按 回车/空格/q/ESC（或在终端按回车）退出 probe")
             win.preview(cap, "probe OK  Enter/q to exit")
+        move_to(mc, observation_pose(args), args, "收尾观察位", mode=0, observation=True)
         return 0
     except RuntimeError as exc:
         common.log("[错误] %s" % exc)
         return 1
     finally:
-        try:
-            gripper_set(mc, 0, args.grip_speed)
-            move_to(mc, observation_pose(args), args, "收尾观察位", mode=0)
-        except Exception:
-            pass
         if win is not None:
             win.close()
         if cap is not None:
             cap.release()
-        try:
-            mc.stop()
-        except Exception:
-            pass
 
 
 def handeye_t(cfg):
@@ -1369,7 +985,8 @@ def flange_xy_for_camera(cfg, cam_x, cam_y, rx, ry, rz):
     return float(cam_x) - float(off[0]), float(cam_y) - float(off[1])
 
 
-def cmd_manual(args):
+@robot_link.controlled
+def cmd_manual(args, mc):
     """
     manual：不指定起始观察位置。启动后不移动机械臂，先手动键盘点动（键位同 06 jog_capture）
     把金桔调进视野，按 x 解除手动控制；程序先算按 x 时的相机 XY，直线回正姿态并抬到
@@ -1405,12 +1022,12 @@ def cmd_manual(args):
     common.log("  数据文件：%s" % args.csv)
     common.log("=" * 62)
 
-    try:
-        mc = common.connect_robot(args.port, args.baud)
-    except Exception as exc:
-        common.log("[错误] %s" % exc)
-        return 1
-    common.prepare_robot(mc)
+    robot_link.check_ready(mc)
+    if read_gripper(mc) is None:
+        raise RuntimeError("夹爪读数无效")
+    mc.set_fresh_mode(1)
+    if mc.get_fresh_mode() != 1:
+        raise RuntimeError("未确认点动刷新模式")
     cap = None
     win = None
     try:
@@ -1436,9 +1053,12 @@ def cmd_manual(args):
                 return 1
             # 先把最后一次目标角发下去，等机械臂停稳（边等边刷新窗口）
             jogger.flush(force=True)
-            wait_still_ui(mc, cap, win, timeout=8.0, status="manual released  settling...")
+            actual = wait_still_ui(mc, cap, win, timeout=8.0, status="manual released  settling...")
+            if max(abs(a-b) for a,b in zip(actual, jogger.target)) > 1.0:
+                raise RuntimeError("未确认点动到位，禁止自动抓取")
+            robot_link.prepare_robot(mc)
             try:
-                cur = common.read_coords(mc)
+                cur = robot_link.read_coords(mc)
             except Exception as exc:
                 common.log("[错误] 读取当前位姿失败：%s" % exc)
                 return 1
@@ -1451,19 +1071,12 @@ def cmd_manual(args):
             common.log("[回正] 相机 XY 保持 (%.1f, %.1f)：末端由 (%.1f, %.1f) 调到 (%.1f, %.1f)"
                        % (cam_x, cam_y, cur[0], cur[1], tx, ty))
             target_up = pose_at(tx, ty, args.obs_z, args)
-            ok = move_to(mc, target_up, args, "回正抬升", mode=1, tries=1, fallback=False)[0]
-            if not ok:
-                common.log("[手动] 无法直线回正到姿态 %.0f/%.0f/%.0f、z=%.1f"
-                           "（可能太远或姿态太斜）；请继续手动调整后再按 x"
-                           % (args.rx, args.ry, args.rz, args.obs_z))
-                continue
+            move_to(mc, target_up, args, "回正抬升", mode=1)
             args.base_x = float(target_up[0])
             args.base_y = float(target_up[1])
             frame, det = capture_kumquat(cap)
             if det is None:
-                win.show(frame, det, "no kumquat after lift  keep jogging  [x] retry")
-                common.log("[手动] 回正后画面里看不到金桔，请继续手动微调后按 x")
-                continue
+                raise RuntimeError("回正后未检测到金桔，取消抓取")
             common.log("[手动] 回正后看到金桔 u=%.1f v=%.1f，开始自动抓取"
                        % (det["u"], det["v"]))
             break
@@ -1496,13 +1109,10 @@ def cmd_manual(args):
             win.close()
         if cap is not None:
             cap.release()
-        try:
-            mc.stop()
-        except Exception:
-            pass
 
 
-def cmd_measure(args):
+@robot_link.controlled
+def cmd_measure(args, mc):
     """
     measure：按偏移档 × 次数逐个抓取试验，每完成一次立即追加一行 CSV。
     启动自动到观察位、测夹爪开合值、粗测像素方向；每个偏移档开始前等回车。
@@ -1546,12 +1156,10 @@ def cmd_measure(args):
                % (total, "（--stop-on-success：成功一次即停）" if args.stop_on_success else "", args.csv))
     common.log("=" * 62)
 
-    try:
-        mc = common.connect_robot(args.port, args.baud)
-    except Exception as exc:
-        common.log("[错误] %s" % exc)
-        return 1
-    common.prepare_robot(mc)
+    if read_gripper(mc) is None:
+        raise RuntimeError("夹爪读数无效，已取消")
+    robot_link.prepare_robot(mc)
+    move_to(mc, observation_pose(args), args, "观察位", mode=0, observation=True)
     cap = None
     win = None
     done = 0
@@ -1564,13 +1172,12 @@ def cmd_measure(args):
             common.log("[预览] 已打开：蓝框=金桔，红点=中心，黄十字=画面中心")
             common.log("[交互] 等确认时：画面窗口按 回车/空格 开始、q 跳过；终端按 回车 开始、输入 q 回车 跳过")
             common.log("       按键只认当前有焦点的窗口；Ctrl+C 随时停止")
-        gripper_set(mc, 0, args.grip_speed)
-        move_to(mc, observation_pose(args), args, "观察位", mode=0)
         pressed = wait_object_placed(cap, win, "measure")
         if not pressed:
             common.log("[取消] 已退出 measure")
             return 1
         auto_start = (pressed == "x")
+        motion.verify_observation(mc, observation_pose(args))
         grip = calibrate_gripper(mc, args)
         scale = calibrate_view(mc, cap, args, cfg, win=win)
         off_x, off_y = tcp_offset_xy(cfg, args)
@@ -1643,19 +1250,10 @@ def cmd_measure(args):
         common.log("[错误] %s" % exc)
         return 1
     finally:
-        try:
-            gripper_set(mc, 0, args.grip_speed)
-            move_to(mc, observation_pose(args), args, "收尾观察位", mode=0)
-        except Exception:
-            pass
         if win is not None:
             win.close()
         if cap is not None:
             cap.release()
-        try:
-            mc.stop()
-        except Exception:
-            pass
 
 
 def wilson_interval(success_n, n, z=1.96):
@@ -1831,11 +1429,11 @@ def add_robot_args(parser):
     返回:
         无
     """
-    parser.add_argument("--port", default=common.DEFAULT_PORT,
-                        help="串口，默认 %s；Windows 用 COM5 之类" % common.DEFAULT_PORT)
-    parser.add_argument("--baud", type=int, default=common.BAUD, help="波特率，默认 115200")
-    parser.add_argument("--speed", type=int, default=30, help="机械臂速度 1~100，默认 30")
-    parser.add_argument("--move-timeout", type=float, default=15.0, help="单次移动超时（秒）")
+    parser.add_argument("--port", default=robot_link.DEFAULT_PORT,
+                        help="串口，默认 %s；Windows 用 COM5 之类" % robot_link.DEFAULT_PORT)
+    parser.add_argument("--baud", type=int, default=robot_link.BAUD, help="波特率，默认 115200")
+    parser.add_argument("--speed", type=int, default=10, help="机械臂速度 1~100，默认 10")
+    parser.add_argument("--move-timeout", type=float, default=25.0, help="单次移动超时（秒）")
     parser.add_argument("--settle", type=float, default=0.4, help="到位后静置（秒）")
     parser.add_argument("--base-x", type=float, default=DEFAULT_BASE_X, help="观察位 x (mm)")
     parser.add_argument("--base-y", type=float, default=DEFAULT_BASE_Y, help="观察位 y (mm)")

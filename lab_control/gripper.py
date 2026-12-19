@@ -1,7 +1,7 @@
-"""09 adaptive gripper calibration and feedback."""
+"""Adaptive gripper calibration and feedback for 09 and 11."""
 import math
 import time
-from robot_link import check_ready, log
+from .robot_link import check_ready, log
 
 
 def read_gripper(mc):

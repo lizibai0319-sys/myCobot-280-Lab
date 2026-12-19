@@ -17,7 +17,8 @@ def release_files():
         "MENU.cmd", "windows/launcher.py", "windows/prepare.ps1", "windows/requirements.lock",
         "windows/catalog.py", "windows/gui.py", "windows/task_worker.py", "windows/simulate.py",
         "windows/test_gui.py", "demo_arrival.py",
-        "09_传得稳_偏移/robot_link.py", "09_传得稳_偏移/motion09.py", "09_传得稳_偏移/grip09.py",
+        "lab_control/__init__.py", "lab_control/robot_link.py", "lab_control/motion.py",
+        "lab_control/gripper.py", "lab_control/grasp.py",
         "03_仅机械臂_进阶/motion_checks.py",
     ))
     for folder in (ROOT / "runtime", ROOT / "windows" / "drivers"):

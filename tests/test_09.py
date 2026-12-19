@@ -14,9 +14,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(next(ROOT.glob("09_*"))))
 import offset_place as task
-import grip09
-import motion09
-import robot_link
+from lab_control import gripper, motion, robot_link, grasp
 
 
 class Clock:
@@ -237,7 +235,7 @@ class Test09(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td, patch.object(task,"time",clock), \
                 patch.object(task.common,"time",clock), patch.object(robot_link,"connect_robot",return_value=robot), \
-                patch.object(motion09,"time",clock), patch.object(grip09,"time",clock), \
+                patch.object(motion,"time",clock), patch.object(gripper,"time",clock), patch.object(grasp,"time",clock), \
                 patch.object(task.common,"open_camera",side_effect=open_camera), \
                 patch.object(task,"MeasureView",return_value=view), redirect_stdout(io.StringIO()) as output:
             argv = [command, "--move-timeout","5"]

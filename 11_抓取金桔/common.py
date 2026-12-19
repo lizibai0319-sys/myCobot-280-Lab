@@ -1,27 +1,20 @@
-#!/usr/bin/env python3
-"""
-课题 11 抓取金桔 公共模块（每个课题文件夹各放一份副本，互不依赖）
-========================================================================
-内容:
-  1) 机械臂: 连接、清状态、阻塞移动、读坐标
-  2) 相机  : 打开、抓帧、金桔检测（RGB 阈值）、画面标注
-  3) 数据  : 公共 8 列 CSV 的表头、追加、编号
-不包含任何自动运动的代码，所有动作由各课题脚本自己调用。
-========================================================================
-"""
+"""Camera, calibration, detection and CSV utilities."""
 import csv
 import json
 import math
 import os
 import sys
+
+# Embedded Python ignores PYTHONPATH. Load lab_control from this installation.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import time
 
 import cv2
 import numpy as np
 
-BAUD = 115200
+
 # 默认串口；Windows 上用 --port COMx 覆盖，或先 set MYCOBOT_PORT=COMx
-DEFAULT_PORT = os.environ.get("MYCOBOT_PORT", "/dev/ttyACM0")
+
 
 CAM_W = 640
 CAM_H = 480
@@ -86,191 +79,6 @@ def ensure_dir(path):
     """
     if path and not os.path.isdir(path):
         os.makedirs(path)
-
-
-# --------------------------------------------------------------------------
-# 机械臂部分
-# --------------------------------------------------------------------------
-
-def connect_robot(port, baud=BAUD, retries=3):
-    """
-    打开串口并做一次通信自检（pymycobot 4.0.8 没有 is_controller_connected）。
-
-    参数:
-        port    —— 串口设备，如 /dev/ttyACM0 或 COM5
-        baud    —— 波特率，M5 固定 115200
-        retries —— get_angles 重试次数
-    返回:
-        MyCobot280 实例
-    异常:
-        RuntimeError —— 读不到 6 个关节角，说明通信不通
-    说明:
-        这里才 import pymycobot：只跑 probe / analyze 时不需要装它、也不需要连机械臂。
-    """
-    from pymycobot import MyCobot280
-
-    mc = MyCobot280(port, baud)
-    angles = None
-    for _ in range(retries):
-        try:
-            angles = mc.get_angles()
-        except Exception:
-            angles = None
-        if isinstance(angles, list) and len(angles) == 6:
-            return mc
-        time.sleep(0.3)
-    raise RuntimeError(
-        "机械臂通信失败：%s 无有效应答。依次检查：\n"
-        "  1) 串口号对不对（Mac 查看 /dev/cu.*，Windows 查看设备管理器，WSL 查看 /dev/ttyACM*）\n"
-        "  2) 机械臂是否上电、底座屏幕是否 Atom:ok\n"
-        "  3) 串口是否被其他程序/ROS 节点占用\n"
-        "  4) Windows 是否需要装 CH340 驱动" % port
-    )
-
-
-def prepare_robot(mc):
-    """
-    清空上次残留动作与错误码，并切到"刷新模式"。
-
-    参数:
-        mc —— MyCobot280 实例
-    返回:
-        无
-    说明:
-        stop() 停掉未走完的动作；set_fresh_mode(1) 只执行最新指令，队列不堆积；
-        clear_error_information() 清零错误码，保证后面读到的是本次动作的错误。
-    """
-    try:
-        mc.stop()
-        time.sleep(0.3)
-    except Exception:
-        pass
-    try:
-        mc.set_fresh_mode(1)
-    except Exception:
-        pass
-    try:
-        mc.clear_error_information()
-    except Exception:
-        pass
-
-
-def wait_until_still(mc, timeout=5.0):
-    """
-    等待机械臂停止运动。
-
-    参数:
-        mc      —— MyCobot280 实例
-        timeout —— 最长等待秒数
-    返回:
-        True 表示已停稳（固件不支持或读数异常也返回 True，避免空等）
-    """
-    start = time.time()
-    while time.time() - start < timeout:
-        try:
-            moving = mc.is_moving()
-        except Exception:
-            return True
-        if moving == 0:
-            return True
-        if moving == -1:
-            return True
-        time.sleep(0.05)
-    return False
-
-
-def angle_diff(a, b):
-    """
-    两个角度（度）之间的最小夹角，返回 0~180。
-
-    参数:
-        a, b —— 角度（度）
-    返回:
-        夹角绝对值（度）
-    """
-    return abs((float(a) - float(b) + 180.0) % 360.0 - 180.0)
-
-
-def pose_error(actual, target):
-    """
-    比较实际坐标与目标坐标的差。
-
-    参数:
-        actual —— 实际 [x, y, z, rx, ry, rz]
-        target —— 目标 [x, y, z, rx, ry, rz]
-    返回:
-        (位置误差 mm, 三个姿态角里最大的误差 度)
-    """
-    pos = math.sqrt(sum((float(actual[i]) - float(target[i])) ** 2 for i in range(3)))
-    ang = max(angle_diff(actual[i], target[i]) for i in range(3, 6))
-    return pos, ang
-
-
-def read_coords(mc, retries=3):
-    """
-    回读末端坐标 [x, y, z, rx, ry, rz]（mm 与度）。
-
-    参数:
-        mc      —— MyCobot280 实例
-        retries —— 重试次数
-    返回:
-        6 个浮点数的列表
-    异常:
-        RuntimeError —— 连续读不到合法坐标
-    """
-    last = None
-    for _ in range(retries):
-        try:
-            coords = mc.get_coords()
-        except Exception:
-            coords = None
-        last = coords
-        if (isinstance(coords, list) and len(coords) == 6
-                and all(isinstance(v, (int, float)) for v in coords)):
-            return [float(v) for v in coords]
-        time.sleep(0.2)
-    raise RuntimeError("读取末端坐标失败，最后返回值：%r" % (last,))
-
-
-def move_coords(mc, target, speed=30, mode=1, timeout=15.0,
-                pos_tol=5.0, ang_tol=3.0):
-    """
-    阻塞式移动到目标坐标，等停稳后回读坐标判断是否真的到位。
-
-    参数:
-        mc      —— MyCobot280 实例
-        target  —— [x, y, z, rx, ry, rz]，mm / 度
-        speed   —— 速度 1~100
-        mode    —— 0 关节运动；1 直线运动（本实验默认 1，水平移动时高度不变）
-        timeout —— 到位超时（秒）
-        pos_tol —— 位置误差容限（mm）
-        ang_tol —— 姿态误差容限（度）
-    返回:
-        1 = 到位；0 = 未到位、超时或通信异常
-    说明:
-        pymycobot 4.0.8 的 sync_send_coords 不管有没有到位都返回 1，
-        不能拿它的返回值判断，所以这里回读坐标自己比。
-    """
-    try:
-        mc.clear_error_information()
-    except Exception:
-        pass
-    coords = [float(v) for v in target]
-    try:
-        try:
-            mc.sync_send_coords(coords, int(speed), int(mode), timeout=timeout)
-        except TypeError:
-            # 个别旧版绑定不接受 timeout 关键字
-            mc.sync_send_coords(coords, int(speed), int(mode))
-    except Exception:
-        return 0
-    wait_until_still(mc, timeout=timeout)
-    try:
-        actual = read_coords(mc)
-    except Exception:
-        return 0
-    pos_err, ang_err = pose_error(actual, coords)
-    return 1 if (pos_err <= pos_tol and ang_err <= ang_tol) else 0
 
 
 # --------------------------------------------------------------------------

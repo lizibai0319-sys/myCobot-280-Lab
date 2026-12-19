@@ -1,8 +1,8 @@
-"""09 pose planning and measured motion checks, independent of camera and gripper."""
+"""Pose planning and arrival checks for experiments 08 through 11."""
 import math
 import time
 
-from robot_link import check_ready, log, motion_state, read_coords, vector
+from .robot_link import check_ready, log, motion_state, read_coords, vector
 
 
 def pose_error(actual, target):
@@ -15,18 +15,18 @@ def observation_angles(mc, target):
     """Use current angles as the seed. Never substitute a cached robot-specific joint pose."""
     current = vector(mc.get_angles(), "当前关节角")
     started = time.monotonic()
-    angles = vector(mc.solve_inv_kinematics(target, current), "观察位逆解")
-    log(f"[观察位逆解] {time.monotonic()-started:.3f}s，六轴 {angles}")
+    angles = vector(mc.solve_inv_kinematics(target, current), "关节逆解")
+    log(f"[关节逆解] {time.monotonic()-started:.3f}s，六轴 {angles}")
     for i, angle in enumerate(angles, 1):
         lo, hi = mc.get_joint_min_angle(i), mc.get_joint_max_angle(i)
         if not (type(lo) in (int, float) and type(hi) in (int, float) and
                 -180 <= lo < 0 < hi <= 180 and lo <= angle <= hi):
             raise RuntimeError(f"J{i} 目标 {angle}° 或限位 [{lo}, {hi}] 无效")
-    predicted = vector(mc.angles_to_coords(angles), "观察位正解")
+    predicted = vector(mc.angles_to_coords(angles), "关节正解")
     pos, ang = pose_error(predicted, target)
     if pos > 1.0 or ang > 1.0:
-        raise RuntimeError(f"观察位正解不匹配：{predicted}，未发送目标")
-    log(f"[观察位正解] {predicted}，请核对实际运动范围")
+        raise RuntimeError(f"关节正解不匹配：{predicted}，未发送目标")
+    log(f"[关节正解] {predicted}，请核对实际运动范围")
     return angles
 
 
@@ -81,7 +81,7 @@ def wait_arrival(mc, target, initial, joints, sent, deadline, settle, pos_tol, a
     raise RuntimeError(f"未在超时前确认到位，已取消后续动作。{last}")
 
 
-def move_coords(mc, target, speed, mode, timeout, pos_tol, ang_tol, settle, label):
+def move_coords(mc, target, speed, mode, timeout, pos_tol, ang_tol, settle, label, *, observation=False):
     target = vector(target, "目标位姿")
     if (mode not in (0, 1) or not 1 <= speed <= 100 or
             not math.isfinite(timeout) or not math.isfinite(settle) or not 0 <= settle < timeout):
@@ -91,7 +91,7 @@ def move_coords(mc, target, speed, mode, timeout, pos_tol, ang_tol, settle, labe
     initial = read_coords(mc)
     pos, ang = pose_error(initial, target)
     # Even a 1 mm deliberate trial offset matters. Only skip an already reached observation.
-    sent = mode != 0 or pos > pos_tol or ang > ang_tol
+    sent = mode != 0 or not observation or pos > pos_tol or ang > ang_tol
     joints = observation_angles(mc, target) if sent and mode == 0 else None
     if sent:
         if mc.get_fresh_mode() != 0 or motion_state(mc) or time.monotonic() >= deadline:
@@ -105,3 +105,11 @@ def move_coords(mc, target, speed, mode, timeout, pos_tol, ang_tol, settle, labe
     else:
         log(f"[{label}] 已在容差内，仅验证停稳")
     return wait_arrival(mc, target, initial, joints, sent, deadline, settle, pos_tol, ang_tol, label)
+
+def move_to(mc, target, args, label, mode=1, pos_tol=5.0, ang_tol=3.0, *, observation=False):
+    """Return only a measured, settled pose. Never switch paths on a fault."""
+    try:
+        return move_coords(mc, target, args.speed, mode, getattr(args, "move_timeout", 25.0),
+                           pos_tol, ang_tol, getattr(args, "settle", 0.4), label, observation=observation)
+    except Exception as exc:
+        raise RuntimeError(f"[{label}] {exc}") from exc

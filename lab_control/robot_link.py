@@ -1,6 +1,7 @@
-"""09 serial boundary for the bundled pymycobot 4.0.8. No camera or GUI imports."""
+"""Shared serial boundary for the bundled pymycobot 4.0.8. No camera or GUI imports."""
 from contextlib import contextmanager
 import math
+from functools import wraps
 import os
 
 BAUD = 115200
@@ -40,7 +41,7 @@ def connect_robot(port, baud):
 @contextmanager
 def session(args):
     """One connection per task. Read-only checks never stop, resume or clear errors."""
-    log(f"[09 连接] {args.port} @ {args.baud}")
+    log(f"[串口连接] {args.port} @ {args.baud}")
     mc = connect_robot(args.port, args.baud)
     try:
         yield mc
@@ -93,7 +94,7 @@ def prepare_robot(mc):
         mode = mc.get_fresh_mode()
     if mode != 0:
         raise RuntimeError(f"无法确认插补模式，回读 {mode}，未发送目标")
-    log("[09 控制器] 已确认上电、静止、六轴使能、插补模式 0")
+    log("[控制器] 已确认上电、静止、六轴使能、插补模式 0")
 
 
 def report(mc):
@@ -104,3 +105,25 @@ def report(mc):
         f"参考系 {mc.get_reference_frame()}，末端类型 {mc.get_end_type()}")
     log(f"[实测] 关节 {vector(mc.get_angles(), '实测关节')}，末端 {read_coords(mc)}")
     log(f"[规划] 关节 {mc.get_angles_plan()}，末端 {mc.get_coords_plan()}")
+
+def controlled(function):
+    """Own one connection for a physical command. Never connect for the 08 camera-only probe."""
+    @wraps(function)
+    def execute(args):
+        try:
+            if args.cmd == "probe" and getattr(args, "move", True) is False:
+                return function(args, None)
+            if not all(math.isfinite(v) for v in vars(args).values() if isinstance(v, float)):
+                raise ValueError("参数必须是有限数值")
+            with session(args) as mc:
+                result = function(args, mc)
+                if result:
+                    raise RuntimeError("本次任务已取消或未完成")
+                return 0
+        except KeyboardInterrupt:
+            log("[中断] 已取消后续动作")
+            return 130
+        except Exception as exc:
+            log(f"[错误] {exc}")
+            return 1
+    return execute

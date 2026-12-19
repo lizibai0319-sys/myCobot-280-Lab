@@ -1,4 +1,4 @@
-"""Build the 09 upgrade and check its contents against all three release archives."""
+"""Build the 08–11 upgrade and check its contents against all three release archives."""
 import hashlib
 from pathlib import Path
 import subprocess
@@ -6,19 +6,23 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-LAB = "09_传得稳_偏移"
+LABS = {next(ROOT.glob(prefix + "_*")).name: [script, "common.py"] for prefix, script in (
+    ("08", "scale_k.py"), ("09", "offset_place.py"),
+    ("10", "gain_converge.py"), ("11", "grasp_kumquat.py"),
+)}
 UI = ["catalog.py", "launcher.py", "task_worker.py"]
-SCRIPTS = ["common.py", "grip09.py", "motion09.py", "robot_link.py", "offset_place.py"]
+SOURCES = {**LABS, "lab_control": ["__init__.py", "motion.py", "robot_link.py", "gripper.py", "grasp.py"],
+           "ui": UI}
 OUT = ROOT / "outputs"
-PATCH = OUT / "myCobot-09-update-v1.0.1.zip"
+PATCH = OUT / "myCobot-08-11-update-v1.0.1.zip"
 
 
 def package_patch():
     with zipfile.ZipFile(PATCH, "w", compression=zipfile.ZIP_DEFLATED) as z:
-        for name in SCRIPTS:
-            z.write(ROOT / LAB / name, f"{PATCH.stem}/{LAB}/{name}")
-        for name in UI:
-            z.write(ROOT / "windows" / name, f"{PATCH.stem}/ui/{name}")
+        for folder, names in SOURCES.items():
+            source = ROOT / ("windows" if folder == "ui" else folder)
+            for name in names:
+                z.write(source / name, f"{PATCH.stem}/{folder}/{name}")
         z.write(ROOT / "docs/update-09.md", f"{PATCH.stem}/README.md")
     digest = hashlib.sha256(PATCH.read_bytes()).hexdigest()
     PATCH.with_suffix(".sha256").write_text(f"{digest}  {PATCH.name}\n", encoding="ascii")
@@ -27,34 +31,38 @@ def package_patch():
 def check_build(platform):
     ui = "windows" if platform == "Windows-x64" else "console"
     with zipfile.ZipFile(OUT / f"myCobot-{platform}.zip") as z, zipfile.ZipFile(PATCH) as patch:
-        assert patch.testzip() is None and len(patch.namelist()) == len(UI) + len(SCRIPTS) + 1
-        for folder, names in [(LAB, SCRIPTS), ("ui", UI)]:
+        assert patch.testzip() is None and len(patch.namelist()) == sum(map(len, SOURCES.values())) + 1
+        for folder, names in SOURCES.items():
             for name in names:
                 blob = patch.read(f"{PATCH.stem}/{folder}/{name}")
-                suffix = f"/{ui if folder == 'ui' else LAB}/{name}"
+                suffix = f"/{ui if folder == 'ui' else folder}/{name}"
                 member, = [item for item in z.namelist() if item.endswith(suffix)]
                 assert blob == z.read(member), (platform, member)
         print("PASS identical patch sources", platform)
 
 
 def test_patch():
-    with tempfile.TemporaryDirectory(prefix="09 更新 ") as tmp:
+    with tempfile.TemporaryDirectory(prefix="08–11 更新 ") as tmp:
         root = Path(tmp)
         (root / "tests").mkdir()
-        (root / LAB).mkdir()
-        (root / LAB / "data").mkdir()
-        data = root / LAB / "data/old.csv"
-        data.write_bytes(b"existing trials")
-        cal = root / LAB / "calibration.json"
-        original = (ROOT / LAB / "calibration.json").read_bytes()
-        cal.write_bytes(original)
+        preserved = {}
+        for lab in LABS:
+            (root / lab / "data").mkdir(parents=True)
+            preserved[root / lab / "data/old.csv"] = b"existing trials"
+            preserved[root / lab / "calibration.json"] = (ROOT / lab / "calibration.json").read_bytes()
+        for file, blob in preserved.items():
+            file.write_bytes(blob)
         with zipfile.ZipFile(PATCH) as z:
-            for name in SCRIPTS:
-                (root / LAB / name).write_bytes(z.read(f"{PATCH.stem}/{LAB}/{name}"))
-        test = root / "tests/test_09.py"
-        test.write_bytes((ROOT / "tests/test_09.py").read_bytes())
-        subprocess.run([ROOT/"runtime/python.exe", "-B", "-X", "utf8", test], cwd=root, check=True)
-        assert cal.read_bytes() == original and data.read_bytes() == b"existing trials"
+            for folder, names in SOURCES.items():
+                target = root / ("windows" if folder == "ui" else folder)
+                target.mkdir(exist_ok=True)
+                for name in names:
+                    (target/name).write_bytes(z.read(f"{PATCH.stem}/{folder}/{name}"))
+        for script in ["test_09.py", "test_labs.py", "test_09_worker.py"]:
+            test = root / "tests" / script
+            test.write_bytes((ROOT / "tests" / script).read_bytes())
+            subprocess.run([ROOT/"runtime/python.exe", "-B", "-X", "utf8", test], cwd=root, check=True)
+        assert all(file.read_bytes() == blob for file, blob in preserved.items())
         print("PASS calibration and data preserved")
 
 

@@ -50,6 +50,7 @@
 ========================================================================
 """
 import argparse
+import math
 import csv
 import os
 import sys
@@ -59,6 +60,7 @@ import numpy as np
 import cv2
 
 import common
+from lab_control import motion, robot_link
 
 STUDENT_ID = "翔宇"
 DEFAULT_OBJECT = "绿色方块"
@@ -167,99 +169,15 @@ def observation_pose(args):
 
 
 def move_to_observation(mc, args, label="观察位"):
-    """
-    用关节运动（mode=0）把机械臂送到观察位，并核对是否真的到位。
+    target = observation_pose(args)
+    if not 60 <= target[2] <= 215:
+        raise ValueError("观察高度必须在 60 至 215 mm 之间")
+    return motion.move_to(mc, target, args, label, mode=0, observation=True)
 
-    参数:
-        mc    —— 已连接的 MyCobot280
-        args  —— 命令行参数（speed/settle/move_timeout 缺省用默认）
-        label —— 日志前缀
-    返回:
-        到位后的实际坐标；读不到返回 None
-    说明:
-        从任意姿态（含折叠归零位）出发都先用 mode=0 关节插补，避免直线插补
-        从远处到观察位时 IK 不可达；未精确到位只告警不退出，后面每个高度
-        仍会用绝对坐标自己核对。
-    """
-    obs = observation_pose(args)
-    speed = min(int(getattr(args, "speed", 30)), 30)
-    timeout = max(float(getattr(args, "move_timeout", 15.0)), 10.0)
-    settle = float(getattr(args, "settle", 0.5))
-    common.log("[%s] 移动机械臂到 x=%.1f y=%.1f z=%.1f 姿态 (%.0f, %.0f, %.0f)…"
-               % (label, obs[0], obs[1], obs[2], obs[3], obs[4], obs[5]))
-    try:
-        ok = common.move_coords(mc, obs, speed, 0, timeout)
-    except Exception as exc:
-        common.log("[警告] %s 移动出错：%s" % (label, exc))
-        ok = 0
-    time.sleep(settle)
-    try:
-        actual = common.read_coords(mc)
-    except Exception as exc:
-        common.log("[警告] %s 后读坐标失败：%s" % (label, exc))
-        return None
-    pos_err, ang_err = common.pose_error(actual, obs)
-    if ok and pos_err <= 5.0 and ang_err <= 3.0:
-        common.log("[%s] 到位：实际 (%.1f, %.1f, %.1f)，误差 %.1fmm / %.1f°"
-                   % (label, actual[0], actual[1], actual[2], pos_err, ang_err))
-    else:
-        common.log("[警告] %s 未精确到位：目标 (%.1f, %.1f, %.1f) 实际 (%.1f, %.1f, %.1f)，"
-                   "差 %.1fmm / %.1f°（后面每个高度会再按绝对坐标核对）"
-                   % (label, obs[0], obs[1], obs[2], actual[0], actual[1], actual[2],
-                      pos_err, ang_err))
+
+def move_checked(mc, target, args, label):
+    actual = motion.move_to(mc, target, args, label, mode=1, pos_tol=1.5)
     return actual
-
-
-def move_with_retry(mc, target, args, label, tries=2):
-    """
-    直线移动到目标，失败时重试；仍失败再退一步用关节运动（mode=0）试一次。
-
-    参数:
-        mc     —— MyCobot280
-        target —— [x, y, z, rx, ry, rz]
-        args   —— 命令行参数（speed/settle/move_timeout）
-        label  —— 日志前缀（如 "高度 80mm" / "trial 7"）
-        tries  —— 直线运动尝试次数
-    返回:
-        (是否到位 bool, 实际坐标 或 None, 最后错误码)
-    说明:
-        单次直线移动偶尔会被固件拒绝/中断（例如刚从极限位置起步），
-        重试一次即可；再不行用关节运动兜底。
-    """
-    last_err = None
-    for attempt in range(1, max(1, int(tries)) + 1):
-        try:
-            ok = common.move_coords(mc, target, args.speed, 1, args.move_timeout)
-        except Exception as exc:
-            common.log("[%s] 第 %d 次移动异常：%s" % (label, attempt, exc))
-            ok = 0
-        time.sleep(args.settle)
-        try:
-            actual = common.read_coords(mc)
-        except Exception:
-            actual = None
-        if actual is not None:
-            pos_err, ang_err = common.pose_error(actual, target)
-            if ok and pos_err <= 5.0 and ang_err <= 3.0:
-                return True, actual, None
-        try:
-            last_err = mc.get_error_information()
-        except Exception:
-            last_err = None
-        common.log("[%s] 第 %d 次直线移动未到位（错误码 %s），重试…"
-                   % (label, attempt, last_err))
-    try:
-        ok = common.move_coords(mc, target, args.speed, 0, max(args.move_timeout, 10.0))
-        time.sleep(args.settle)
-        actual = common.read_coords(mc)
-    except Exception:
-        return False, None, last_err
-    pos_err, ang_err = common.pose_error(actual, target)
-    if ok and pos_err <= 5.0 and ang_err <= 3.0:
-        common.log("[%s] 直线未到位，改用关节运动后到位" % label)
-        return True, actual, None
-    return False, actual, last_err
-
 
 def confirm(prompt):
     """
@@ -535,9 +453,7 @@ def rough_scale(mc, cap, args, height, view=None):
     """
     z_cmd = args.table_z + height
     base_pose = pose_at(args.base_x, args.base_y, z_cmd, args)
-    ok_base, coords0, _ = move_with_retry(mc, base_pose, args, "粗测 %.0fmm 基准位" % height, tries=1)
-    if not ok_base or coords0 is None:
-        return None
+    coords0 = move_checked(mc, base_pose, args, "粗测 %.0fmm 基准位" % height)
 
     frame0, det0 = capture_green(cap)
     if view is not None:
@@ -550,15 +466,13 @@ def rough_scale(mc, cap, args, height, view=None):
 
     for sign in (+1, -1):
         target = pose_at(coords0[0] + sign * args.probe_mm, coords0[1], z_cmd, args)
-        ok_p, _, _ = move_with_retry(
-            mc, target, args, "粗测 %+0.1fmm" % (sign * args.probe_mm), tries=1)
-        if not ok_p:
-            continue
+        move_checked(
+            mc, target, args, "粗测 %+0.1fmm" % (sign * args.probe_mm))
         frame1, det1 = capture_green(cap)
         if view is not None:
             view.show(frame1, det1, "rough h=%.0fmm  step %+0.1fmm" % (height, sign * args.probe_mm))
         # 先回基准位，再判断测没测到
-        move_with_retry(mc, base_pose, args, "粗测回基准位", tries=1)
+        move_checked(mc, base_pose, args, "粗测回基准位")
         if det1 is None:
             continue
 
@@ -620,11 +534,8 @@ def run_one_trial(mc, cap, args, height, trial_id, axis, px_target, sign, step_m
     notes = []
 
     # 1) 回基准位，读坐标 + 看绿色方块
-    ok_base, coords0, err_base = move_with_retry(
-        mc, base_pose, args, "trial %d 回基准位" % trial_id, tries=1)
-    if not ok_base or coords0 is None:
-        row["notes"] = "回基准位未到位（错误码 %s）" % err_base
-        return row, False
+    coords0 = move_checked(
+        mc, base_pose, args, "trial %d 回基准位" % trial_id)
     frame0, det0 = capture_green(cap)
     if view is not None:
         view.show(frame0, det0, "h=%.0fmm trial %d  %s %+0.1fmm  base"
@@ -637,25 +548,14 @@ def run_one_trial(mc, cap, args, height, trial_id, axis, px_target, sign, step_m
 
     # 2) 走已知毫米数
     target = pose_at(coords0[0] + dx_cmd, coords0[1] + dy_cmd, z_cmd, args)
-    ok_step, _, err_step = move_with_retry(
-        mc, target, args, "trial %d 移动" % trial_id, tries=1)
-    result = 1 if ok_step else 0
-    if result == 0 and not notes:
-        notes.append("移动未到位（错误码 %s）" % err_step)
-    try:
-        coords1 = common.read_coords(mc)
-    except Exception as exc:
-        row["notes"] = "移动后读坐标失败:%s" % exc
-        return row, False
+    coords1 = move_checked(
+        mc, target, args, "trial %d 移动" % trial_id)
     frame1, det1 = capture_green(cap)
     if view is not None:
         view.show(frame1, det1, "h=%.0fmm trial %d  %s %+0.1fmm  moved"
                   % (height, trial_id, axis, sign * step_mm))
 
-    try:
-        err = mc.get_error_information()
-    except Exception:
-        err = None
+    robot_link.check_ready(mc)
 
     delta_x = coords1[0] - coords0[0]
     delta_y = coords1[1] - coords0[1]
@@ -701,9 +601,6 @@ def run_one_trial(mc, cap, args, height, trial_id, axis, px_target, sign, step_m
             if abs(diff) > max(3.0, 0.25 * step_mm):
                 notes.append("设定%.1f实际%.1f差%.1fmm" % (step_mm, abs(moved), diff))
 
-    if err not in (0, "0", None):
-        ok = False
-        notes.append("错误码%s" % err)
 
     row["success"] = 1 if ok else 0
 
@@ -734,19 +631,15 @@ def run_one_trial(mc, cap, args, height, trial_id, axis, px_target, sign, step_m
 # --------------------------------------------------------------------------
 
 def open_optional_gripper(mc):
-    """仅相机配置不会发送夹爪动作。"""
-    try:
-        value = mc.get_gripper_value()
-        if type(value) is not int or not 0 <= value <= 100:
-            common.log("[提示] 夹爪读数无效，跳过张爪，继续相机实验。")
-            return
-        mc.set_gripper_state(0, 50)
-        time.sleep(0.5)
-    except Exception as exc:
-        common.log("[提示] 跳过可选夹爪操作：%s" % exc)
+    value = mc.get_gripper_value()
+    if type(value) is not int or not 0 <= value <= 100:
+        common.log("[提示] 未检测到可用夹爪，跳过张爪")
+        return
+    from lab_control.gripper import gripper_set
+    gripper_set(mc, 0, 50)
 
-
-def cmd_probe(args):
+@robot_link.controlled
+def cmd_probe(args, mc):
     """
     probe 子命令：看相机和绿色方块检测；加 --move 会先把机械臂自动移到观察位。
 
@@ -761,15 +654,9 @@ def cmd_probe(args):
         common.log("[错误] %s" % exc)
         return 1
     if getattr(args, "move", False):
-        # 先把机械臂（从任意姿态）用关节运动送到观察位，再开相机看画面
-        try:
-            mc = common.connect_robot(args.port, args.baud)
-            common.prepare_robot(mc)
-            open_optional_gripper(mc)
-            move_to_observation(mc, args, label="观察位")
-        except Exception as exc:
-            common.log("[错误] 连机械臂/移到观察位失败：%s（去掉 --move 可只看相机）" % exc)
-            return 1
+        robot_link.prepare_robot(mc)
+        move_to_observation(mc, args)
+        open_optional_gripper(mc)
     cap = common.open_camera(args.cam)
     common.log("probe：按 q 或 ESC 退出。")
     common.log("把绿色方块放在画面中央附近，看红点是否稳定、黄十字是否在绿色方块附近。")
@@ -799,7 +686,8 @@ def cmd_probe(args):
     return 0
 
 
-def cmd_measure(args):
+@robot_link.controlled
+def cmd_measure(args, mc):
     """
     measure 子命令：四个高度 × 两个方向 × N 次，自动测量并追加写入 CSV。
 
@@ -822,9 +710,9 @@ def cmd_measure(args):
 
     zs = [args.table_z + h for h in heights]
     for h, z in zip(heights, zs):
-        if z < -100.0 or z > 215.0:
+        if not math.isfinite(z) or z < 60.0 or z > 205.0:
             raise SystemExit(
-                "高度 %.0fmm 对应的末端 z=%.1f 超出安全范围（z 应在 -100~215，约 210 以上会超出臂展），"
+                "高度 %.0fmm 对应的末端 z=%.1f 超出测量范围（z 应在 60~205，另需预留 10 mm 观察高度），"
                 "检查 --table-z（当前 %.1f）与 --heights（当前 %s）"
                 % (h, z, args.table_z, args.heights))
 
@@ -852,12 +740,8 @@ def cmd_measure(args):
     common.log_calibration(calib)
     common.log("=" * 62)
 
-    mc = common.connect_robot(args.port, args.baud)
-    coords = common.read_coords(mc)
-    common.log("[连接] 成功，当前坐标 x=%.1f y=%.1f z=%.1f" % (coords[0], coords[1], coords[2]))
-    common.prepare_robot(mc)
-
-    # 夹爪张开，避免挡住相机视线
+    robot_link.prepare_robot(mc)
+    move_to_observation(mc, args)
     open_optional_gripper(mc)
 
     cap = common.open_camera(args.cam)
@@ -867,14 +751,10 @@ def cmd_measure(args):
         common.log("[预览] 已打开：绿框=绿色方块，红点=中心，黄十字=画面中心")
         common.log("[交互] 等确认时：画面窗口按 回车/空格 开始、q 跳过；终端按 回车 开始、输入 q 回车 跳过")
         common.log("       按键只认当前有焦点的窗口；Ctrl+C 随时停止")
-    common.log("[安全] 机械臂即将动作，手放在电源旁；按 Ctrl+C 随时停止")
-    # 先自己走到观察位（从任意姿态/折叠归零位出发都用关节运动 mode=0）
-    move_to_observation(mc, args)
     view.pump(cap, "ready")
 
     done = 0
     ok_count = 0
-    interrupted = False
     try:
         for h in heights:
             z_cmd = args.table_z + h
@@ -888,26 +768,10 @@ def cmd_measure(args):
                     continue
                 common.log("[开始] 高度 %.0f mm" % h)
 
-            # 先到当前高度的基准位，确认真的到位（失败会重试，并打印错误码）
+            # 先到当前高度的基准位，确认真的到位（失败取消后续步骤）
             base_pose = pose_at(args.base_x, args.base_y, z_cmd, args)
-            ok_base, c0, err_base = move_with_retry(mc, base_pose, args, "高度 %.0fmm 基准位" % h)
-            if not ok_base or c0 is None:
-                if c0 is not None:
-                    common.log("[跳过] 高度 %.0fmm 未到位：目标 (%.1f, %.1f, %.1f)，实际 (%.1f, %.1f, %.1f)"
-                               "（错误码 %s，可能超出臂展/被限位）"
-                               % (h, base_pose[0], base_pose[1], base_pose[2],
-                                  c0[0], c0[1], c0[2], err_base))
-                else:
-                    common.log("[跳过] 高度 %.0fmm 移动/读坐标失败" % h)
-                total -= 2 * len(plan)
-                continue
-
-            try:
-                k_rough = rough_scale(mc, cap, args, h, view=view)
-            except Exception as exc:
-                common.log("[跳过] 高度 %.0fmm 粗测出错：%s" % (h, exc))
-                total -= 2 * len(plan)
-                continue
+            c0 = move_checked(mc, base_pose, args, "高度 %.0fmm 基准位" % h)
+            k_rough = rough_scale(mc, cap, args, h, view=view)
             if k_rough is None:
                 common.log("[跳过] 高度 %.0fmm 粗测失败：绿色方块没看到、移动后出画面，"
                            "或相机方向与 --x-image-axis 不符（看上面的提示）" % h)
@@ -939,34 +803,14 @@ def cmd_measure(args):
                                   img_col,
                                   float(px_shift) if px_shift not in ("", None) else float("nan"),
                                   row.get("k_mm_per_px") or "-", tail))
-    except KeyboardInterrupt:
-        interrupted = True
-        common.log("")
-        common.log("[中断] 收到 Ctrl+C，正在停止机械臂……")
-        try:
-            mc.stop()
-        except Exception:
-            pass
+        move_to_observation(mc, args, label="收尾观察位")
     finally:
-        try:
-            cap.release()
-        except Exception:
-            pass
-        try:
-            mc.stop()
-        except Exception:
-            pass
-        if not interrupted:
-            # 正常结束：抬回观察位，方便直接看清场/收尾
-            try:
-                move_to_observation(mc, args, label="收尾观察位")
-            except Exception:
-                pass
+        cap.release()
         view.close()
         common.log("")
         common.log("=" * 62)
-        common.log("结束：本次记录 %d 次，成功 %d 次，失败 %d 次%s"
-                   % (done, ok_count, done - ok_count, "（被中断）" if interrupted else ""))
+        common.log("结束：本次记录 %d 次，成功 %d 次，失败 %d 次"
+                   % (done, ok_count, done - ok_count))
         common.log("数据已保存：%s" % args.csv)
         common.log("下一步：python3 -u scale_k.py analyze")
         common.log("=" * 62)
@@ -1154,10 +998,10 @@ def add_robot_args(parser):
     返回:
         无
     """
-    parser.add_argument("--port", default=common.DEFAULT_PORT,
-                        help="机械臂串口，默认 %s（Windows 用 COMx）" % common.DEFAULT_PORT)
-    parser.add_argument("--baud", type=int, default=common.BAUD,
-                        help="波特率，默认 %d" % common.BAUD)
+    parser.add_argument("--port", default=robot_link.DEFAULT_PORT,
+                        help="机械臂串口，默认 %s（Windows 用 COMx）" % robot_link.DEFAULT_PORT)
+    parser.add_argument("--baud", type=int, default=robot_link.BAUD,
+                        help="波特率，默认 %d" % robot_link.BAUD)
 
 
 def add_cam_args(parser):
@@ -1189,7 +1033,7 @@ def build_parser():
     p_probe.add_argument("--mask", action="store_true", help="同时显示绿色方块掩码窗口（调 HSV 阈值用）")
     p_probe.add_argument("--move", action="store_true",
                          help="先把机械臂自动移到观察位（最高高度档 + 10mm）再预览")
-    p_probe.add_argument("--speed", type=int, default=30, help="移动到观察位的速度 1~100，默认 30")
+    p_probe.add_argument("--speed", type=int, default=10, help="移动到观察位的速度 1~100，默认 10")
 
     p_measure = sub.add_parser("measure", help="正式测量并追加写入 CSV（会让机械臂运动）")
     add_robot_args(p_measure)
@@ -1210,13 +1054,13 @@ def build_parser():
     p_measure.add_argument("--rx", type=float, default=DEFAULT_RX, help="固定姿态 rx (度)")
     p_measure.add_argument("--ry", type=float, default=DEFAULT_RY, help="固定姿态 ry (度)")
     p_measure.add_argument("--rz", type=float, default=DEFAULT_RZ, help="固定姿态 rz (度)")
-    p_measure.add_argument("--speed", type=int, default=30, help="运动速度 1~100，默认 30")
+    p_measure.add_argument("--speed", type=int, default=10, help="运动速度 1~100，默认 10")
     p_measure.add_argument("--probe-mm", type=float, default=DEFAULT_PROBE_MM,
                            help="粗测比例尺时先走的小步长 (mm)，默认 %.1f" % DEFAULT_PROBE_MM)
     p_measure.add_argument("--settle", type=float, default=0.5,
                            help="每次停下后等画面稳定再检测（秒），默认 0.5")
-    p_measure.add_argument("--move-timeout", type=float, default=15.0,
-                           help="单次移动到位超时（秒），默认 15")
+    p_measure.add_argument("--move-timeout", type=float, default=25.0,
+                           help="单次移动到位超时（秒），默认 25")
     p_measure.add_argument("--min-shift", type=float, default=DEFAULT_MIN_SHIFT,
                            help="像素变化小于这个值算失败，默认 %.1f px" % DEFAULT_MIN_SHIFT)
     p_measure.add_argument("--max-step-mm", type=float, default=DEFAULT_MAX_STEP_MM,

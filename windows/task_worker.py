@@ -185,7 +185,7 @@ def install_bridge(action):
             raise RuntimeError("此操作不使用串口")
         check_stop()
         init(robot, *args, **kwargs)
-        if action.group == "09":
+        if action.group in ("08", "09", "10", "11"):
             robot.check_cancelled = check_stop
         if action.moving:
             check_stop()

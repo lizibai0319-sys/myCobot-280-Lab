@@ -64,6 +64,8 @@ import numpy as np
 import cv2
 
 import common
+from lab_control import motion, robot_link
+from lab_control.motion import move_to
 
 DEFAULT_OBJECT = "绿色方块"
 
@@ -447,58 +449,6 @@ def capture_green(cap, settle=0.12, tries=5, stable_px=3.0):
     return frame, det
 
 
-def move_to(mc, target, args, label, mode=1, tries=2, fallback=True,
-            pos_tol=5.0, ang_tol=3.0):
-    """
-    移动到目标，失败重试；仍失败时可用关节运动兜底一次。
-
-    参数:
-        mc       —— MyCobot280
-        target   —— [x, y, z, rx, ry, rz]
-        args     —— 命令行参数（speed/settle/move_timeout）
-        label    —— 日志前缀
-        mode     —— 1 直线 / 0 关节
-        tries    —— 尝试次数
-        fallback —— 直线失败后是否允许关节运动兜底（本实验 mode=0 时传 False）
-        pos_tol  —— 到位位置容差（mm），默认 5mm；对中移动传 1.5mm
-        ang_tol  —— 到位姿态容差（度）
-    返回:
-        (是否到位 bool, 实际坐标 或 None)
-    """
-    actual = None
-    for attempt in range(1, max(1, int(tries)) + 1):
-        try:
-            ok = common.move_coords(mc, target, args.speed, mode, args.move_timeout,
-                                    pos_tol=pos_tol, ang_tol=ang_tol)
-        except Exception as exc:
-            common.log("[%s] 移动异常：%s" % (label, exc))
-            ok = 0
-        time.sleep(args.settle)
-        try:
-            actual = common.read_coords(mc)
-        except Exception:
-            actual = None
-        if ok and actual is not None:
-            pos_err, ang_err = common.pose_error(actual, target)
-            if pos_err <= pos_tol and ang_err <= ang_tol:
-                return True, actual
-        if attempt < tries:
-            common.log("[%s] 第 %d 次未到位，重试…" % (label, attempt))
-    if not fallback:
-        return False, actual
-    # 兜底：关节运动
-    try:
-        common.move_coords(mc, target, args.speed, 0, max(args.move_timeout, 10.0),
-                           pos_tol=pos_tol, ang_tol=ang_tol)
-        time.sleep(args.settle)
-        actual = common.read_coords(mc)
-        pos_err, ang_err = common.pose_error(actual, target)
-        if pos_err <= pos_tol and ang_err <= ang_tol:
-            return True, actual
-        return False, actual
-    except Exception:
-        return False, None
-
 
 def calibrate_view(mc, cap, args, cfg, win=None):
     """
@@ -523,9 +473,7 @@ def calibrate_view(mc, cap, args, cfg, win=None):
         RuntimeError —— 观察位看不到绿色方块 / 像素变化太小
     """
     base = observation_pose(args)
-    ok, c0 = move_to(mc, base, args, "观察位", mode=0)
-    if not ok or c0 is None:
-        raise RuntimeError("机械臂无法到达观察位，检查 --obs-z/--base-x/--base-y/--rx/--ry/--rz")
+    c0 = motion.verify_observation(mc, base)
     frame0, det0 = capture_green(cap)
     if win is not None:
         win.show(frame0, det0, "calib: base")
@@ -537,10 +485,10 @@ def calibrate_view(mc, cap, args, cfg, win=None):
     probe = float(args.probe_mm)
     # +X
     tgt = pose_at(c0[0] + probe, c0[1], c0[2], args)
-    ok, _ = move_to(mc, tgt, args, "粗测+X", mode=1)
-    frame_x, detx = capture_green(cap) if ok else (None, None)
+    move_to(mc, tgt, args, "粗测+X", mode=1)
+    frame_x, detx = capture_green(cap)
     move_to(mc, pose_at(c0[0], c0[1], c0[2], args), args, "回位", mode=1)
-    if win is not None and ok:
+    if win is not None:
         win.show(frame_x, detx, "calib: +X %.1fmm" % probe)
     if detx is None:
         raise RuntimeError("+X 走 %.1f mm 后看不到绿色方块（方块太靠边或移动方向异常）；先把方块放画面中央" % probe)
@@ -552,10 +500,10 @@ def calibrate_view(mc, cap, args, cfg, win=None):
 
     # +Y
     tgt = pose_at(c0[0], c0[1] + probe, c0[2], args)
-    ok, _ = move_to(mc, tgt, args, "粗测+Y", mode=1)
-    frame_y, dety = capture_green(cap) if ok else (None, None)
+    move_to(mc, tgt, args, "粗测+Y", mode=1)
+    frame_y, dety = capture_green(cap)
     move_to(mc, pose_at(c0[0], c0[1], c0[2], args), args, "回位", mode=1)
-    if win is not None and ok:
+    if win is not None:
         win.show(frame_y, dety, "calib: +Y %.1fmm" % probe)
     if dety is None:
         raise RuntimeError("+Y 走 %.1f mm 后看不到绿色方块；先把方块放画面中央" % probe)
@@ -626,7 +574,7 @@ def align_run(mc, cap, args, scale, cfg, gain, mode, label="对中", win=None):
         图像 u 横向/列、v 纵向/行：du=u-cx 是横向误差、dv=v-cy 是纵向误差；
         本机安装下基座 X ↔ 图像 v、基座 Y ↔ 图像 u，所以 dx 用 dv、dy 用 du；
         单步超过 max_step 会被截断，clamped=1 记入 trace 和 clamped_n；
-        某步没完全到位（>ALIGN_POS_TOL）时用读回的实际坐标继续，不中断。
+        每段都需要实测到位，未到位时中断。
     """
     cam = cfg["camera"]
     tu, tv = float(cam["cx"]), float(cam["cy"])
@@ -637,7 +585,7 @@ def align_run(mc, cap, args, scale, cfg, gain, mode, label="对中", win=None):
     mode = int(mode)
 
     t0 = time.time()
-    pose = common.read_coords(mc)
+    pose = robot_link.read_coords(mc)
     trace = []
     converged = False
     failure_mode = ""
@@ -721,8 +669,7 @@ def align_run(mc, cap, args, scale, cfg, gain, mode, label="对中", win=None):
         clamped = 1 if (abs(raw_dx) > lim + 1e-9 or abs(raw_dy) > lim + 1e-9) else 0
         tgt = pose_at(pose[0] + dx, pose[1] + dy, pose[2], args)
         t_mv = time.time()
-        ok, actual = move_to(mc, tgt, args, label, mode=mode, tries=2,
-                             fallback=(mode == 1), pos_tol=ALIGN_POS_TOL)
+        actual = move_to(mc, tgt, args, label, mode=mode, pos_tol=ALIGN_POS_TOL)
         move_s = time.time() - t_mv
         trow.update({
             "cmd_dx": common.fmt_num(dx, 2), "cmd_dy": common.fmt_num(dy, 2),
@@ -730,16 +677,7 @@ def align_run(mc, cap, args, scale, cfg, gain, mode, label="对中", win=None):
             "target_x": common.fmt_num(tgt[0], 2), "target_y": common.fmt_num(tgt[1], 2),
             "move_s": common.fmt_num(move_s, 2),
         })
-        if actual is None:
-            trace.append(trow)
-            failure_mode = FAIL_MOVE
-            failure_note = "第 %d 次移动失败（读不到坐标）" % it
-            iterations = it
-            final = dict(obs)
-            common.log("[%s] 第 %d 次移动失败（读不到坐标）" % (label, it))
-            break
-
-        pos_err = common.pose_error(actual, tgt)[0]
+        pos_err = motion.pose_error(actual, tgt)[0]
         step_mm = math.hypot(dx, dy)
         moves += 1
         total_path += step_mm
@@ -757,8 +695,6 @@ def align_run(mc, cap, args, scale, cfg, gain, mode, label="对中", win=None):
                    "到位误差 %.2f mm，%.2f s"
                    % (label, it, obs["du"], obs["dv"], obs["err_px"], dx, dy,
                       " [clamped]" if clamped else "", pos_err, move_s))
-        if not ok:
-            common.log("[%s] 这一步未完全到位，用实际坐标继续" % label)
         pose = actual
         time.sleep(0.15)
     else:
@@ -839,11 +775,7 @@ def run_one_trial(mc, cap, args, scale, cfg, gain, mode, trial_id, win=None):
     label = "trial %d mode%d g%.2f" % (trial_id, int(mode), float(gain))
 
     def back_to_obs():
-        """把机械臂放回观察位（不计入收敛时间）。"""
-        try:
-            move_to(mc, observation_pose(args), args, "回观察位", mode=0, tries=1)
-        except Exception:
-            pass
+        move_to(mc, observation_pose(args), args, "回观察位", mode=0, observation=True)
 
     def finish(failure_mode="", notes=""):
         """收尾：填失败类型/备注，回观察位，刷新一下窗口。"""
@@ -858,9 +790,7 @@ def run_one_trial(mc, cap, args, scale, cfg, gain, mode, trial_id, win=None):
         return row
 
     # 0) 回起始偏置位（固定起始条件：观察位平移 (start_dx, start_dy)）
-    ok, _ = move_to(mc, start_pose(args), args, label + " 起始位", mode=0)
-    if not ok:
-        return finish(FAIL_OTHER, "无法到达起始偏置位")
+    move_to(mc, start_pose(args), args, label + " 起始位", mode=0)
 
     # 1) 视觉对中收敛过程
     res = align_run(mc, cap, args, scale, cfg, gain, mode, label=label, win=win)
@@ -955,7 +885,8 @@ def wait_block_placed(cap, win, label="probe"):
 # 子命令
 # --------------------------------------------------------------------------
 
-def cmd_probe(args):
+@robot_link.controlled
+def cmd_probe(args, mc):
     """
     probe：连接机械臂 -> 观察位 -> 粗测像素方向/比例 -> 从起始偏置位做一次对中，
     打印每一步的收敛过程。不写 CSV、不抓取、不下降。
@@ -971,12 +902,8 @@ def cmd_probe(args):
     except (FileNotFoundError, ValueError) as exc:
         common.log("[错误] %s" % exc)
         return 1
-    try:
-        mc = common.connect_robot(args.port, args.baud)
-    except Exception as exc:
-        common.log("[错误] %s" % exc)
-        return 1
-    common.prepare_robot(mc)
+    robot_link.prepare_robot(mc)
+    move_to(mc, observation_pose(args), args, "观察位", mode=0, observation=True)
     cap = None
     win = None
     try:
@@ -986,7 +913,6 @@ def cmd_probe(args):
         win = MeasureView()
         if win.enabled:
             common.log("[预览] 已打开：绿框=绿色方块，红点=中心，黄十字=画面中心")
-        move_to(mc, observation_pose(args), args, "观察位", mode=0)
         if not wait_block_placed(cap, win, "probe"):
             common.log("[取消] 已退出 probe")
             return 1
@@ -994,10 +920,7 @@ def cmd_probe(args):
         common.log("[起始] 每次对中从观察位偏移 (%+.1f, %+.1f) mm 出发，起始偏置位 x=%.1f y=%.1f"
                    % (args.start_dx, args.start_dy,
                       args.base_x + args.start_dx, args.base_y + args.start_dy))
-        ok, _ = move_to(mc, start_pose(args), args, "起始偏置位", mode=0)
-        if not ok:
-            common.log("[失败] 无法到达起始偏置位")
-            return 1
+        move_to(mc, start_pose(args), args, "起始偏置位", mode=0)
         res = align_run(mc, cap, args, scale, cfg, args.align_gain, args.mode,
                         label="probe mode%d g%.2f" % (int(args.mode), float(args.align_gain)),
                         win=win)
@@ -1014,26 +937,20 @@ def cmd_probe(args):
         if win.enabled:
             common.log("[预览] 按 回车/空格/q/ESC（或在终端按回车）退出 probe")
             win.preview(cap, "probe OK  Enter/q to exit")
+        move_to(mc, observation_pose(args), args, "收尾观察位", mode=0, observation=True)
         return 0
     except RuntimeError as exc:
         common.log("[错误] %s" % exc)
         return 1
     finally:
-        try:
-            move_to(mc, observation_pose(args), args, "收尾观察位", mode=0)
-        except Exception:
-            pass
         if win is not None:
             win.close()
         if cap is not None:
             cap.release()
-        try:
-            mc.stop()
-        except Exception:
-            pass
 
 
-def cmd_measure(args):
+@robot_link.controlled
+def cmd_measure(args, mc):
     """
     measure：按 mode × 增益 × 次数逐个试验，每完成一次立即追加一行汇总 CSV，
     并对每个观测点追加一行 trace CSV。启动自动到观察位、粗测像素方向；每组开始前等回车。
@@ -1087,12 +1004,8 @@ def cmd_measure(args):
     common.log("  轨迹明细：%s" % args.trace_csv)
     common.log("=" * 66)
 
-    try:
-        mc = common.connect_robot(args.port, args.baud)
-    except Exception as exc:
-        common.log("[错误] %s" % exc)
-        return 1
-    common.prepare_robot(mc)
+    robot_link.prepare_robot(mc)
+    move_to(mc, observation_pose(args), args, "观察位", mode=0, observation=True)
     cap = None
     win = None
     done = 0
@@ -1105,8 +1018,6 @@ def cmd_measure(args):
             common.log("[预览] 已打开：绿框=绿色方块，红点=中心，黄十字=画面中心")
             common.log("[交互] 等确认时：画面窗口按 回车/空格 开始、q 跳过；终端按 回车 开始、输入 q 回车 跳过")
             common.log("       按键只认当前有焦点的窗口；Ctrl+C 随时停止")
-        common.log("[安全] 机械臂即将动作，手放电源旁；Ctrl+C 随时停止")
-        move_to(mc, observation_pose(args), args, "观察位", mode=0)
         if not wait_block_placed(cap, win, "measure"):
             common.log("[取消] 已退出 measure")
             return 1
@@ -1152,18 +1063,10 @@ def cmd_measure(args):
         common.log("[错误] %s" % exc)
         return 1
     finally:
-        try:
-            move_to(mc, observation_pose(args), args, "收尾观察位", mode=0)
-        except Exception:
-            pass
         if win is not None:
             win.close()
         if cap is not None:
             cap.release()
-        try:
-            mc.stop()
-        except Exception:
-            pass
 
 
 # --------------------------------------------------------------------------
@@ -1600,11 +1503,11 @@ def add_robot_args(parser):
     返回:
         无
     """
-    parser.add_argument("--port", default=common.DEFAULT_PORT,
-                        help="串口，默认 %s；Windows 用 COM5 之类" % common.DEFAULT_PORT)
-    parser.add_argument("--baud", type=int, default=common.BAUD, help="波特率，默认 115200")
-    parser.add_argument("--speed", type=int, default=30, help="机械臂速度 1~100，默认 30")
-    parser.add_argument("--move-timeout", type=float, default=15.0, help="单次移动超时（秒）")
+    parser.add_argument("--port", default=robot_link.DEFAULT_PORT,
+                        help="串口，默认 %s；Windows 用 COM5 之类" % robot_link.DEFAULT_PORT)
+    parser.add_argument("--baud", type=int, default=robot_link.BAUD, help="波特率，默认 115200")
+    parser.add_argument("--speed", type=int, default=10, help="机械臂速度 1~100，默认 10")
+    parser.add_argument("--move-timeout", type=float, default=25.0, help="单次移动超时（秒）")
     parser.add_argument("--settle", type=float, default=0.4, help="到位后静置（秒）")
     parser.add_argument("--base-x", type=float, default=DEFAULT_BASE_X, help="观察位 x (mm)")
     parser.add_argument("--base-y", type=float, default=DEFAULT_BASE_Y, help="观察位 y (mm)")
