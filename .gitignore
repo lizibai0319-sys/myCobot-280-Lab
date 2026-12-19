@@ -1,0 +1,37 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+/runtime/
+/.portable-build/
+/.runtime-*/
+/.mac-setup.*/
+/outputs/
+/07_手眼标定/capture_handeye/portable_data/
+/07_手眼标定/capture_handeye/_debug_tags.png
+
+# 实验运行产物（每次跑 measure/analyze 重新生成；CSV/图/报告不进版本管理）
+data/
+result/
+
+# 手眼标定：C++ 编译产物、排查截图
+07_手眼标定/apriltag_handeye/build/
+probe/
+CMakeFiles/
+CMakeCache.txt
+
+# 相机/点动采集的临时图片（07 的标定样本 images/ 需要保留，不要忽略）
+06_相机与夹爪/images/
+05_仅相机/camera_test.jpg
+
+# 系统 / 编辑器杂项
+.DS_Store
+Thumbs.db
+*:Zone.Identifier
+.idea/
+.vscode/
+*.swp
+*~

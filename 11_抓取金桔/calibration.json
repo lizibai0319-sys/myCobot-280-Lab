@@ -1,0 +1,54 @@
+{
+  "note": "相机内参来自 kalibr (camchain-calib.yaml)，手眼标定来自 cpp ethz_apriltag2 + cv::calibrateHandEye (handeye_result.json)。程序统一读本文件，不再读原始 yaml/json。",
+  "sources": {
+    "camera": "camchain-calib.yaml",
+    "handeye": "handeye_result.json"
+  },
+  "camera": {
+    "camera_model": "pinhole",
+    "distortion_model": "radtan",
+    "width": 640,
+    "height": 480,
+    "fx": 509.25329062718095,
+    "fy": 509.4112155103022,
+    "cx": 341.2827170647622,
+    "cy": 268.80152373128885,
+    "K": [
+      [509.25329062718095, 0.0, 341.2827170647622],
+      [0.0, 509.4112155103022, 268.80152373128885],
+      [0.0, 0.0, 1.0]
+    ],
+    "distortion": [0.09568514484150918, -0.148163250730156, -0.005532597738662705, -0.006227495974056532, 0.0],
+    "distortion_order": ["k1", "k2", "p1", "p2", "k3"],
+    "note": "distortion 按 OpenCV 5 个系数 (k1,k2,p1,p2,k3) 排；kalibr 只给前 4 个，k3 补 0。分辨率必须 640x480，换分辨率要重标。"
+  },
+  "handeye": {
+    "solver": "cpp ethz_apriltag2 + cv::calibrateHandEye",
+    "method": "TSAI",
+    "rpy_order": "ZYX",
+    "convention": "眼在手上：p_ee = T_ee_cam @ p_cam；单位 mm，p_ee、p_cam 均为 [x,y,z,1]（mm）",
+    "T_ee_cam_mm": [
+      [-0.68123413507, -0.731933344007, 0.013915212763, -31.0191714195],
+      [0.731957413612, -0.681337179605, -0.00424173856538, 32.5293115218],
+      [0.0125856217101, 0.00729572604112, 0.999894181655, 2.87505660844],
+      [0.0, 0.0, 0.0, 1.0]
+    ],
+    "translation_mm": [-31.019, 32.529, 2.875],
+    "euler_deg": [0.418, -0.721, 132.944],
+    "board_spread_mm": [0.6831, 0.8407, 0.8263],
+    "board_spread_norm_mm": 1.3623,
+    "num_samples": 21,
+    "all_candidates": [
+      {"method": "TSAI", "rpy_order": "ZYX", "score": 1.3623},
+      {"method": "PARK", "rpy_order": "ZYX", "score": 1.3674},
+      {"method": "HORAUD", "rpy_order": "ZYX", "score": 1.3692},
+      {"method": "DANIILIDIS", "rpy_order": "ZYX", "score": 1.3789},
+      {"method": "ANDREFF", "rpy_order": "ZYX", "score": 6.0554},
+      {"method": "DANIILIDIS", "rpy_order": "XYZ", "score": 26.8576},
+      {"method": "HORAUD", "rpy_order": "XYZ", "score": 41.2061},
+      {"method": "PARK", "rpy_order": "XYZ", "score": 41.2862},
+      {"method": "TSAI", "rpy_order": "XYZ", "score": 44.1741},
+      {"method": "ANDREFF", "rpy_order": "XYZ", "score": 79.6054}
+    ]
+  }
+}

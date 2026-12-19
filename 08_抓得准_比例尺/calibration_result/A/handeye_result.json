@@ -1,0 +1,28 @@
+{
+  "method": "TSAI",
+  "rpy_order": "ZYX",
+  "solver": "cpp ethz_apriltag2 + cv::calibrateHandEye",
+  "T_ee_cam": [
+    [-0.68123413507, -0.731933344007, 0.013915212763, -0.0310191714195],
+    [0.731957413612, -0.681337179605, -0.00424173856538, 0.0325293115218],
+    [0.0125856217101, 0.00729572604112, 0.999894181655, 0.00287505660844],
+    [0, 0, 0, 1]
+  ],
+  "translation_mm": [-31.019, 32.529, 2.875],
+  "euler_deg": [0.418, -0.721, 132.944],
+  "board_spread_mm": [0.6831, 0.8407, 0.8263],
+  "board_spread_norm_mm": 1.3623,
+  "num_samples": 21,
+  "all_candidates": [
+    {"method": "TSAI", "rpy_order": "ZYX", "score": 1.3623},
+    {"method": "PARK", "rpy_order": "ZYX", "score": 1.3674},
+    {"method": "HORAUD", "rpy_order": "ZYX", "score": 1.3692},
+    {"method": "DANIILIDIS", "rpy_order": "ZYX", "score": 1.3789},
+    {"method": "ANDREFF", "rpy_order": "ZYX", "score": 6.0554},
+    {"method": "DANIILIDIS", "rpy_order": "XYZ", "score": 26.8576},
+    {"method": "HORAUD", "rpy_order": "XYZ", "score": 41.2061},
+    {"method": "PARK", "rpy_order": "XYZ", "score": 41.2862},
+    {"method": "TSAI", "rpy_order": "XYZ", "score": 44.1741},
+    {"method": "ANDREFF", "rpy_order": "XYZ", "score": 79.6054}
+  ]
+}
