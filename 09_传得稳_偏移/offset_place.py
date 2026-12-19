@@ -515,9 +515,9 @@ def calibrate_view(mc, cap, args, cfg, win=None):
     probe = float(args.probe_mm)
     # +X
     tgt = pose_at(c0[0] + probe, c0[1], c0[2], args)
-    move_to(mc, tgt, args, "粗测+X", mode=1, pos_tol=ALIGN_POS_TOL)
+    actual_x = move_to(mc, tgt, args, "粗测+X", mode=1, pos_tol=ALIGN_POS_TOL, horizontal=True)
     frame_x, detx = capture_green(cap)
-    move_to(mc, pose_at(c0[0], c0[1], c0[2], args), args, "回位", mode=1, pos_tol=ALIGN_POS_TOL)
+    move_to(mc, pose_at(c0[0], c0[1], c0[2], args), args, "回位", mode=1, pos_tol=ALIGN_POS_TOL, horizontal=True)
     if win is not None:
         win.show(frame_x, detx, "calib: +X %.1fmm" % probe)
     if detx is None:
@@ -525,14 +525,17 @@ def calibrate_view(mc, cap, args, cfg, win=None):
     dv = detx["v"] - v0
     if abs(dv) < 3.0:
         raise RuntimeError("+X 走 %.1f mm 后图像 v 只变了 %.1f px，检查相机/方块" % (probe, dv))
-    kx = probe / abs(dv)
+    dx_actual = actual_x[0] - c0[0]
+    if dx_actual < 0.5 * probe:
+        raise RuntimeError("X 粗测实际位移不足，取消后续动作")
+    kx = dx_actual / abs(dv)
     sx = 1.0 if dv > 0 else -1.0
 
     # +Y
     tgt = pose_at(c0[0], c0[1] + probe, c0[2], args)
-    move_to(mc, tgt, args, "粗测+Y", mode=1, pos_tol=ALIGN_POS_TOL)
+    actual_y = move_to(mc, tgt, args, "粗测+Y", mode=1, pos_tol=ALIGN_POS_TOL, horizontal=True)
     frame_y, dety = capture_green(cap)
-    move_to(mc, pose_at(c0[0], c0[1], c0[2], args), args, "回位", mode=1, pos_tol=ALIGN_POS_TOL)
+    move_to(mc, pose_at(c0[0], c0[1], c0[2], args), args, "回位", mode=1, pos_tol=ALIGN_POS_TOL, horizontal=True)
     if win is not None:
         win.show(frame_y, dety, "calib: +Y %.1fmm" % probe)
     if dety is None:
@@ -540,7 +543,10 @@ def calibrate_view(mc, cap, args, cfg, win=None):
     du = dety["u"] - u0
     if abs(du) < 3.0:
         raise RuntimeError("+Y 走 %.1f mm 后图像 u 只变了 %.1f px，检查相机/方块" % (probe, du))
-    ky = probe / abs(du)
+    dy_actual = actual_y[1] - c0[1]
+    if dy_actual < 0.5 * probe:
+        raise RuntimeError("Y 粗测实际位移不足，取消后续动作")
+    ky = dy_actual / abs(du)
     sy = 1.0 if du > 0 else -1.0
 
     common.log("[粗测] kx=%.3f mm/px (基座X方向，由图像v测得；X+ -> v%s)  "
@@ -599,10 +605,10 @@ def align_over_object(mc, cap, args, scale, cfg, label="对中", win=None):
         lim = float(args.max_step)
         dx = max(-lim, min(lim, dx))
         dy = max(-lim, min(lim, dy))
-        tgt = pose_at(pose[0] + dx, pose[1] + dy, pose[2], args)
+        tgt = pose_at(pose[0] + dx, pose[1] + dy, args.obs_z, args)
         if it == int(args.align_iters):
             break  # 不能用移动前的旧画面批准下降
-        pose = move_to(mc, tgt, args, label, mode=1, pos_tol=ALIGN_POS_TOL)
+        pose = move_to(mc, tgt, args, label, mode=1, pos_tol=ALIGN_POS_TOL, horizontal=True)
     common.log("[%s] 未收敛：最后误差 (%s)" % (label, last))
     return None
 

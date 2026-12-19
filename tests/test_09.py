@@ -253,6 +253,46 @@ class Test09(unittest.TestCase):
                     self.rows = list(csv.DictReader(stream))
             return rc
 
+    def test_coordinate_dropout(self):
+        for persistent in (False, True):
+            board, clock = Robot(), Clock()
+            board.fresh = 0
+            board.pose = OBS.copy()
+            read = board.get_coords
+            def simulate_read():
+                if board.target and (persistent or not board.samples):
+                    board.samples += 1
+                    return -1
+                return read()
+            board.get_coords = simulate_read
+            with patch.object(motion, "time", clock), redirect_stdout(io.StringIO()):
+                args = task.build_parser().parse_args(["probe"])
+                def probe():
+                    with robot_link.session(args) as mc:
+                        motion.move_to(mc, [228., *OBS[1:]], args, "粗测+X", horizontal=True, pos_tol=1.5)
+                with patch.object(robot_link, "connect_robot", return_value=board):
+                    if persistent:
+                        with self.assertRaisesRegex(RuntimeError, "连续两次"):
+                            probe()
+                    else:
+                        probe()
+            self.assertEqual([e[0] for e in board.events], ["move", "stop"] if persistent else ["move"])
+
+    def test_measured_alignment_replay(self):
+        goal = [204.103, 9.863, 190.5, 180., 0., 45.]
+        initial = [207.4, 10.1, 190.5, -179.8, .2, 45.87]
+        for z, horizontal, passed in [(192.2,True,True),(194.,True,False),(192.2,False,False)]:
+            board, clock = Robot(), Clock()
+            board.pose = [204., 8.9, z, 179.82, -.59, 45.]
+            with patch.object(motion,"time",clock), redirect_stdout(io.StringIO()):
+                def wait():
+                    return motion.wait_arrival(board, goal, initial, None, True, 2, .4, 1.5, 3., "对中", horizontal)
+                if passed:
+                    self.assertEqual(wait(), board.pose)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        wait()
+
     def test_full_grasp(self):
         self.assertEqual(self.exercise("measure"),0,self.logs)
         self.assertEqual(self.events[0],("move",OBS,0))

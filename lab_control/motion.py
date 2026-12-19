@@ -39,15 +39,31 @@ def verify_observation(mc, target):
     return actual
 
 
-def wait_arrival(mc, target, initial, joints, sent, deadline, settle, pos_tol, ang_tol, label):
+def wait_arrival(mc, target, initial, joints, sent, deadline, settle, pos_tol, ang_tol, label, horizontal=False):
     started = time.monotonic()
     next_log = started
     displaced = False
+    missed = False
+    plan_logged = False
+    first_read = True
+    required_mm, required_deg = pose_error(initial, target)
+    require_motion = sent and (required_mm > 0.5 or required_deg > 0.5)
     stable = []
     last = f"初始位姿 {initial}"
     while time.monotonic() < deadline:
-        time.sleep(0.10)
-        actual = read_coords(mc)
+        # Give the controller time to start before polling. An SDK -1 is not a pose.
+        time.sleep(0.20 if sent and first_read else 0.15)
+        first_read = False
+        raw = mc.get_coords()
+        if raw is None or (type(raw) is int and raw == -1):
+            stable.clear()
+            if missed:
+                raise RuntimeError("连续两次未取得实测位姿，请检查串口和控制器供电")
+            missed = True
+            log(f"[{label}] 实测位姿无应答，复核状态后仅重读坐标，不重发目标")
+            motion_state(mc)
+            continue
+        actual = vector(raw, "实测位姿")
         moving = motion_state(mc)
         now = time.monotonic()
         pos, ang = pose_error(actual, target)
@@ -56,10 +72,21 @@ def wait_arrival(mc, target, initial, joints, sent, deadline, settle, pos_tol, a
         last = f"运动 {moving}，位置误差 {pos:.2f} mm，角度误差 {ang:.2f}°，实测 {actual}"
         if now >= deadline:
             break
+        # Vision re-measures XY on every correction. Keep Z bounded independently.
+        outside = pos > pos_tol
+        if horizontal:
+            xy = math.dist(actual[:2], target[:2])
+            dz = abs(actual[2] - target[2])
+            outside = xy > pos_tol or dz > 3.0
+            last += f"，水平误差 {xy:.2f} mm，高度误差 {dz:.2f} mm"
         if now >= next_log:
             log(f"[{label} {now-started:.1f}s] {last}")
             next_log = now + 1.0
-        if moving or pos > pos_tol or ang > ang_tol:
+        if moving or outside or ang > ang_tol or (require_motion and not displaced):
+            if sent and not displaced and not plan_logged and now - started >= 0.6:
+                plan = mc.get_angles_plan() if joints else mc.get_coords_plan()
+                log(f"[{label}] 尚未检测到位移，当前规划{'角' if joints else '位姿'} {plan}")
+                plan_logged = True
             stable.clear()
             if sent and not displaced and now - started >= 3:
                 raise RuntimeError(f"已收到应答，3 秒未检测到位移，停止且不重发。{last}")
@@ -81,7 +108,7 @@ def wait_arrival(mc, target, initial, joints, sent, deadline, settle, pos_tol, a
     raise RuntimeError(f"未在超时前确认到位，已取消后续动作。{last}")
 
 
-def move_coords(mc, target, speed, mode, timeout, pos_tol, ang_tol, settle, label, *, observation=False):
+def move_coords(mc, target, speed, mode, timeout, pos_tol, ang_tol, settle, label, *, observation=False, horizontal=False):
     target = vector(target, "目标位姿")
     if (mode not in (0, 1) or not 1 <= speed <= 100 or
             not math.isfinite(timeout) or not math.isfinite(settle) or not 0 <= settle < timeout):
@@ -100,16 +127,17 @@ def move_coords(mc, target, speed, mode, timeout, pos_tol, ang_tol, settle, labe
         ack = mc.send_angles(joints, speed) if joints else mc.send_coords(target, speed, 1)
         if ack != 1:
             raise RuntimeError(f"指令应答异常 {ack}，执行状态未知，禁止重发")
-        plan = mc.get_angles_plan() if joints else mc.get_coords_plan()
-        log(f"[{label}] 控制器已应答，当前规划{'角' if joints else '位姿'} {plan}，等待实测到位")
+        log(f"[{label}] 控制器已应答，等待实测到位")
     else:
         log(f"[{label}] 已在容差内，仅验证停稳")
-    return wait_arrival(mc, target, initial, joints, sent, deadline, settle, pos_tol, ang_tol, label)
+    return wait_arrival(mc, target, initial, joints, sent, deadline, settle, pos_tol, ang_tol, label, horizontal)
 
-def move_to(mc, target, args, label, mode=1, pos_tol=5.0, ang_tol=3.0, *, observation=False):
+
+def move_to(mc, target, args, label, mode=1, pos_tol=5.0, ang_tol=3.0, *, observation=False, horizontal=False):
     """Return only a measured, settled pose. Never switch paths on a fault."""
     try:
         return move_coords(mc, target, args.speed, mode, getattr(args, "move_timeout", 25.0),
-                           pos_tol, ang_tol, getattr(args, "settle", 0.4), label, observation=observation)
+                           pos_tol, ang_tol, getattr(args, "settle", 0.4), label, observation=observation,
+                           horizontal=horizontal)
     except Exception as exc:
         raise RuntimeError(f"[{label}] {exc}") from exc

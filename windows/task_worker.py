@@ -198,8 +198,13 @@ def install_bridge(action):
             if not isinstance(angles,list) or len(angles)!=6 or robot.get_error_information()!=0:
                 raise RuntimeError("机械臂角度或错误状态异常，请先运行 01 诊断。")
             if action.claw:
-                val = robot.get_gripper_value()
-                if type(val) is not int or not 0<=val<=100:
+                for attempt in range(3):
+                    val = robot.get_gripper_value()
+                    if type(val) is int and 0 <= val <= 100:
+                        break
+                    if attempt < 2:
+                        time.sleep(.12)
+                else:
                     raise RuntimeError(f"夹爪读数 {val} 无效，未启动动作。请检查夹爪。")
             if robot not in active:
                 active.append(robot)

@@ -32,7 +32,7 @@ On a Mac, check **Apple menu → About This Mac**. Choose arm64 for an Apple M-s
 
 **Experiment 09 in v1.0.1** has two diagnostic options. **只读诊断与试算** reads the controller state and checks the observation pose without moving. **只到观察位** moves only the arm, with no camera or gripper commands. **偏移抓取实验** starts a full trial after the observation pose has been verified. Its defaults are speed 10, one trial and zero offset. The [update guide](docs/update-09.md) explains how to keep calibration and trial data.
 
-A controller can acknowledge a motion command while the measured pose stays unchanged. In that case 09 requests a stop after three seconds without resending the target. Physical motion on the affected controller remains unverified.
+A controller can acknowledge a motion command while the measured pose stays unchanged. In that case 09 requests a stop after three seconds without resending the target. A user-run test confirmed arrival at observation but later lost position feedback during a horizontal probe. A complete physical trial remains unverified. If a stop is unconfirmed, keep clear and use the physical cutoff if motion may continue.
 
 | Group | Experiment | What to look for |
 |---|---|---|
@@ -100,6 +100,6 @@ The shared Qt console, task definitions and worker live in `windows/` in the sou
 
 ## Verification scope
 
-The Windows release was extracted and tested on Windows x64 with the bundled runtime. The default 08–11 settings completed 125 simulated trials (96 scale measurements, 1 block grasp, 20 gain comparisons and 8 fruit trials). Offline 08–11 checks covered image scale, pick and place, gain comparison, manual handoff, fault handling and report generation using simulated devices. Physical execution of 08–11 remains unverified. Other checks covered the GUI, simulated control, controller recovery, sample calibration and experiment command-line help. The two Mac archives were checked for dependency compatibility, Mach-O architectures, executable permissions and shell syntax. Their shared Python code was tested on Windows with simulated devices. **Native macOS startup, camera authorization and USB communication still need testing on both Mac architectures.**
+The Windows release was extracted and tested on Windows x64 with the bundled runtime. The default 08–11 settings completed 125 simulated trials (96 scale measurements, 1 block grasp, 20 gain comparisons and 8 fruit trials). Offline 08–11 checks covered image scale, pick and place, gain comparison, manual handoff, fault handling and report generation using simulated devices. Full physical runs of 08–11 remain unverified. Other checks covered the GUI, simulated control, controller recovery, sample calibration and experiment command-line help. The two Mac archives were checked for dependency compatibility, Mach-O architectures, executable permissions and shell syntax. Their shared Python code was tested on Windows with simulated devices. **Native macOS startup, camera authorization and USB communication still need testing on both Mac architectures.**
 
 [All releases](https://github.com/lizibai0319-sys/myCobot-280-Lab/releases) · [Report an issue](https://github.com/lizibai0319-sys/myCobot-280-Lab/issues)

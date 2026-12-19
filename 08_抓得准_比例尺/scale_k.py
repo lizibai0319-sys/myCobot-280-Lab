@@ -175,8 +175,8 @@ def move_to_observation(mc, args, label="观察位"):
     return motion.move_to(mc, target, args, label, mode=0, observation=True)
 
 
-def move_checked(mc, target, args, label):
-    actual = motion.move_to(mc, target, args, label, mode=1, pos_tol=1.5)
+def move_checked(mc, target, args, label, *, horizontal=True):
+    actual = motion.move_to(mc, target, args, label, mode=1, pos_tol=1.5, horizontal=horizontal)
     return actual
 
 def confirm(prompt):
@@ -770,7 +770,7 @@ def cmd_measure(args, mc):
 
             # 先到当前高度的基准位，确认真的到位（失败取消后续步骤）
             base_pose = pose_at(args.base_x, args.base_y, z_cmd, args)
-            c0 = move_checked(mc, base_pose, args, "高度 %.0fmm 基准位" % h)
+            c0 = move_checked(mc, base_pose, args, "高度 %.0fmm 基准位" % h, horizontal=False)
             k_rough = rough_scale(mc, cap, args, h, view=view)
             if k_rough is None:
                 common.log("[跳过] 高度 %.0fmm 粗测失败：绿色方块没看到、移动后出画面，"
