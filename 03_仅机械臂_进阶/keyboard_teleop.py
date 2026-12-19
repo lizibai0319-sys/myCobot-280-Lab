@@ -25,8 +25,14 @@
 """
 import argparse
 import os
+from pathlib import Path
 import sys
 import time
+
+_ROOT = str(Path(__file__).resolve().parents[1])
+if _ROOT not in sys.path:
+    sys.path.append(_ROOT)
+from demo_arrival import check_servos, check_state, enable_serial_timeouts, stop_robot
 
 WINDOWS = sys.platform.startswith("win")
 if not WINDOWS:
@@ -199,8 +205,10 @@ def connect_robot(port, baud):
         RuntimeError —— get_angles 拿不到 6 个数，说明通信不通
     """
     mc = MyCobot280(port, baud)
+    enable_serial_timeouts(mc)
     angles = read_angles(mc)
     if angles is None:
+        mc.close()
         raise RuntimeError(
             f"通信失败：{port} 无有效应答。依次检查 "
             f"Atom:ok / 串口线是否插好 / 端口是否被其他程序占用 / Linux 用户是否在 dialout 组"
@@ -210,21 +218,20 @@ def connect_robot(port, baud):
 
 def prepare_robot(mc):
     """
-    清空上次残留动作与错误码，并把固件切到"刷新模式"。
-
-    参数:
-        mc —— MyCobot280 实例
-    返回:
-        无
-    说明:
-        遥操作里每条指令前都 stop() 会打断正在走的动作，看起来一顿一顿。
-        正确做法是 set_fresh_mode(1)：新指令直接顶掉未执行的旧指令，
-        队列自然不会堆积，动作连续 —— 这就是"开始前清空执行队列"的落地方式。
+    先核实控制器未暂停且无错误码，再按需切到刷新模式（不盲目 stop/清错）。
     """
-    mc.stop()
-    time.sleep(0.5)
-    mc.set_fresh_mode(1)
-    mc.clear_error_information()
+    if check_state(mc):
+        raise RuntimeError("机械臂仍在运动，未启动点动")
+    check_servos(mc)
+    mode = mc.get_fresh_mode()
+    if mode != 1:
+        ack = mc.set_fresh_mode(1)
+        if ack not in (1, None):
+            raise RuntimeError(f"切换刷新模式失败，应答 {ack}")
+        time.sleep(0.35)
+        mode = mc.get_fresh_mode()
+    if mode != 1 or check_state(mc):
+        raise RuntimeError(f"无法确认刷新模式（当前 {mode}）或静止状态")
 
 
 def send_target(mc, target, speed):
@@ -238,7 +245,9 @@ def send_target(mc, target, speed):
     返回:
         无
     """
-    mc.send_angles([round(v, 2) for v in target], speed)
+    ack = mc.send_angles([round(v, 2) for v in target], speed)
+    if ack != 1:
+        log(f"[警告] 下发目标未获确认（应答 {ack}）：{target}")
 
 
 def apply_key(key, target, step):
@@ -386,20 +395,20 @@ def main():
     log("脚本开始：键盘遥操作关节角（Ctrl+C 退出，? 看按键表）")
 
     mc, angles = connect_robot(args.port, args.baud)
-    prepare_robot(mc)
-
-    log(f"[连接] {args.port} @ {args.baud}   初始角度 {fmt_angles(angles)}")
-    log(f"[参数] 步长 {args.step}°   速度 {args.speed}   软限位 ±{JOINT_LIMITS[0][1]:.0f}°   刷新模式已开")
-    log("关节:      J1       J2       J3       J4       J5       J6")
-    log(HELP_TEXT)
-
     try:
+        prepare_robot(mc)
+
+        log(f"[连接] {args.port} @ {args.baud}   初始角度 {fmt_angles(angles)}")
+        log(f"[参数] 步长 {args.step}°   速度 {args.speed}   软限位 ±{JOINT_LIMITS[0][1]:.0f}°   刷新模式已开")
+        log("关节:      J1       J2       J3       J4       J5       J6")
+        log(HELP_TEXT)
+
         run(mc, angles, args.step, args.speed)
     except KeyboardInterrupt:
         pass
     finally:
         try:
-            mc.stop()
+            stop_robot(mc)
         except Exception:
             pass
         final = read_angles(mc)
@@ -408,6 +417,7 @@ def main():
             log(f"[退出] 错误码 {mc.get_error_information()}")
         except Exception:
             pass
+        mc.close()
 
 
 if __name__ == "__main__":

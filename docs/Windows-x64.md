@@ -1,5 +1,9 @@
 # myCobot 280 Lab for Windows x64
 
+08、09、10 各自按包内的 `docs/lab-08.md`、`docs/lab-09.md`、`docs/lab-10.md` 操作。
+
+08、09、10 分别独立采集。采集结果只保存原始 CSV，详细操作及续跑见 [08–11 独立实验指南](docs/update-09.md)。
+
 **Windows 10 or 11, 64-bit x86 processor** · Python 3.13.9 · DirectShow
 
 ## Launch and check
@@ -46,7 +50,7 @@ On confirmed motion tasks, the controller check may clear a stored error and rel
 - **04** requires a connected adaptive gripper. Skip gripper operations in **09** and **11** if you only have a camera.
 - **05** overwrites `05_仅相机/camera_test.jpg`. **06** adds images and joint/pose rows to `06_相机与夹爪/images/` and its `jog_capture.csv`.
 - **07** saves new captures under `07_手眼标定/capture_handeye/portable_data/`. The solve writes `handeye_result.json` there. Review it before updating any downstream configuration.
-- **08–11** cover scale, placement offset, alignment gain and kumquat grasping. Each experiment reads its own `calibration.json`. Verify camera mounting, resolution, table height and grasp height for your setup. Offline analysis reads that experiment’s `data/` CSV files and writes to `result/`.
+- **08–11** cover scale, placement offset, alignment gain and kumquat grasping. Each experiment reads its own `calibration.json`. Verify camera mounting, resolution, table height and grasp height for your setup. Each run saves raw CSV files under `data/runs/<run ID>/`.
 
 Back up your captures, results and configuration files before installing an update. Extract each release into its own directory.
 
@@ -72,4 +76,4 @@ Keep the shared `lab_control` folder next to the numbered folders. Automatic tri
 - **10** compares alignment gains and joint or linear control with a green block. It does not grasp.
 - **11** uses orange fruit. **手动定位抓取** starts in manual mode. X requests the switch to automatic grasping after checking the last jog. **金桔抓取实验** starts at the observation pose. Verify grasp height first.
 
-Use **离线分析** in the corresponding experiment after data collection. It reads that experiment's CSV files without connecting to hardware.
+Use **恢复 CSV** to restore missing CSV files from saved trials without connecting to hardware.

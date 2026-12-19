@@ -11,14 +11,16 @@ ROOT = Path(__file__).resolve().parents[1]
 def release_files():
     """保留仓库内实验和样本，忽略开发机的 .venv、用户采集结果与缓存。"""
     tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode("utf-8")
-    files = {ROOT / s for s in tracked.split("\0") if s and s[:2].isdigit()}
+    files = {ROOT / s for s in tracked.split("\0") if s and s[:2].isdigit() and not {"data","result"}.intersection(Path(s).parts)}
     files.update(ROOT / name for name in (
         "START.cmd", "快速开始.txt", "docs/Windows-x64.md", "setup_env_win.ps1", "setup_env_linux.sh",
         "MENU.cmd", "windows/launcher.py", "windows/prepare.ps1", "windows/requirements.lock",
         "windows/catalog.py", "windows/gui.py", "windows/task_worker.py", "windows/simulate.py",
         "windows/test_gui.py", "demo_arrival.py",
         "lab_control/__init__.py", "lab_control/robot_link.py", "lab_control/motion.py",
-        "lab_control/gripper.py", "lab_control/grasp.py",
+        "lab_control/gripper.py", "lab_control/grasp.py", "lab_control/batch.py",
+        "lab_control/vision.py", "docs/update-09.md",
+        "docs/lab-08.md", "docs/lab-09.md", "docs/lab-10.md",
         "03_仅机械臂_进阶/motion_checks.py",
     ))
     for folder in (ROOT / "runtime", ROOT / "windows" / "drivers"):

@@ -34,8 +34,8 @@ def test_recovery():
             finally:
                 worker.cancel.clear()
         assert r.resume.call_count==int(case in ("paused","clear_error"))
-        assert r.clear_error_information.called==(case in ("clear_error","fault"))
-        assert r.stop.called==(case in ("paused","clear_error","stop_clears","bad_stop","drift","cancel","fault"))
+        assert r.clear_error_information.called==(case=="clear_error")
+        assert r.stop.called==(case in ("paused","clear_error","stop_clears","bad_stop","drift","cancel"))
     for error in (1, 16, 19, 255):
         robot = Mock()
         robot.is_power_on.return_value = 1
@@ -142,6 +142,30 @@ def main():
                 ui.start()
                 assert ui.process is None
         print(f"PASS   {len(ACTIONS)} 个操作与参数，实机确认取消",flush=True)
+        import json
+        import tempfile
+        from PySide6.QtWidgets import QPushButton
+        with tempfile.TemporaryDirectory() as td:
+            a=next(a for a in ACTIONS if a.group=="09" and a.command=="measure")
+            folder=Path(td)/"data/.state/20261219_090000_000000"
+            folder.mkdir(parents=True)
+            p={k.replace("-","_"):v for k,v in a.defaults().items()}
+            p.update(cmd="measure",trials=3)
+            (folder/"config.json").write_text(json.dumps(dict(parameters=p,group="09")))
+            (folder/"progress.json").write_text(json.dumps(dict(state="partial",completed=1,planned=3)))
+            with patch("catalog.script_path",return_value=Path(td)/"lab.py"):
+                ui.select(8)
+                ui.selector.setCurrentIndex(ui.selector.findData(ACTIONS.index(a)))
+                ui.runChoice.setCurrentIndex(1)
+                assert ui.runChoice.currentData()[0]==folder.name
+                assert ui.editors["trials"].text()=="3" and ui.editors["trials"].isReadOnly()
+                buttons={b.text():b for b in ui.scroll.widget().findChildren(QPushButton)}
+                buttons["正式分组"].click()
+                assert ui.editors["trials"].text()=="8" and ui.editors["offsets"].text()=="0,1,3,5"
+                assert ui.runChoice.currentData() is None
+                buttons["小样试跑"].click()
+                assert ui.editors["trials"].text()=="1" and ui.editors["offsets"].text()=="0"
+                print("PASS   09 独立批次续跑与分组预设",flush=True)
         for i,a in enumerate(ACTIONS):
             if a.group>"06" and a.command!="sample":
                 continue

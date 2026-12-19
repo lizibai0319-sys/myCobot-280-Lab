@@ -1,7 +1,7 @@
 """Shared, measured pick, hold and replace sequence for block and fruit trials."""
 import time
 from . import motion, robot_link
-from .gripper import contact_judge, gripper_set, read_gripper, require_open, slip_judge
+from .gripper import _read_settled_gripper, contact_judge, gripper_set, read_gripper, require_open, slip_judge
 from .motion import move_to
 
 FAIL_MISS = "没碰到"
@@ -66,7 +66,7 @@ def run_one_trial(mc, cap, args, scale, cfg, grip, object_name, offset_mm, trial
         if failure_mode == FAIL_SLIP:
             move_to(mc, grasp, args, "疑似滑落，先下降放回")
         gripper_set(mc, 0, args.grip_speed)
-        require_open(mc, grip["open"])
+        require_open(mc, grip["open"], timeout=max(1.5, float(args.release_wait)))
         back_to_obs()
         if win is not None:
             win.pump(cap, "trial %d  done  success=0" % trial_id)
@@ -79,7 +79,8 @@ def run_one_trial(mc, cap, args, scale, cfg, grip, object_name, offset_mm, trial
     ali = align(mc, cap, args, scale, cfg,
                             label="trial %d 对中" % trial_id, win=win)
     if ali is None:
-        raise RuntimeError("视觉对中失败，取消本批次，不下降、不操作夹爪")
+        row.update(failure_mode="视觉对中失败", notes="目标丢失、不稳定或未收敛，未下降")
+        return row
     if "align_iter" in fields:
         row["align_iter"] = ali["iter"]
     if "grip_open_value" in fields:
@@ -106,8 +107,13 @@ def run_one_trial(mc, cap, args, scale, cfg, grip, object_name, offset_mm, trial
 
     # 3) 在观察高度移到夹爪中心 + 偏移处，再竖直下降到抓取高度
     high = pose_at(cmd_x, cmd_y, args.obs_z, args)
-    move_to(mc, high, args, "trial %d 移上方" % trial_id)
     grasp = pose_at(cmd_x, cmd_y, args.grasp_z, args)
+    lift = pose_at(cmd_x, cmd_y, args.grasp_z + args.lift_mm, args)
+    # Read-only endpoint checks before committing to the pick. Not a path guarantee.
+    for endpoint in (high, grasp, lift):
+        motion.observation_angles(mc, endpoint)
+    motion.verify_observation(mc, align_pose)
+    move_to(mc, high, args, "trial %d 移上方" % trial_id)
     g_actual = move_to(mc, grasp, args, "trial %d 下降" % trial_id)
     row["grasp_x"] = fmt_num(g_actual[0], 2)
     row["grasp_y"] = fmt_num(g_actual[1], 2)
@@ -125,7 +131,7 @@ def run_one_trial(mc, cap, args, scale, cfg, grip, object_name, offset_mm, trial
         raise RuntimeError("抓取位发生变化，取消闭合")
     gripper_set(mc, 1, args.grip_speed)
     time.sleep(float(args.close_wait))
-    g_close = read_gripper(mc)
+    g_close = _read_settled_gripper(mc)
     row["grip_close_value"] = "" if g_close is None else fmt_num(g_close, 0)
     if win is not None:
         win.pump(cap, "trial %d  close  g=%s" % (trial_id, "NA" if g_close is None else "%.0f" % g_close))
@@ -135,20 +141,18 @@ def run_one_trial(mc, cap, args, scale, cfg, grip, object_name, offset_mm, trial
         return finish(FAIL_MISS, contact_note)
 
     # 5) 抬高，保持 hold_time，看夹爪有没有继续闭合（滑落）
-    lift_z = args.grasp_z + float(args.lift_mm)
-    lift = pose_at(cmd_x, cmd_y, lift_z, args)
     l_actual = move_to(mc, lift, args, "trial %d 抬起" % trial_id)
     row["lift_z_actual"] = fmt_num(l_actual[2], 2)
 
     # 从闭合到保持结束，抬升途中的变化也计入滑落。
-    g_lift = read_gripper(mc)
+    g_lift = read_gripper(mc, retries=3)
     if g_lift is None:
         raise RuntimeError("抬起后夹爪读数无效")
     g_base = g_close
     hold_start = time.monotonic()
     g_vals = [g_lift]
     while True:
-        g_now = read_gripper(mc)
+        g_now = read_gripper(mc, retries=3)
         if g_now is None:
             raise RuntimeError("保持期间夹爪读数无效")
         g_vals.append(g_now)
@@ -176,7 +180,7 @@ def run_one_trial(mc, cap, args, scale, cfg, grip, object_name, offset_mm, trial
     move_to(mc, back, args, "trial %d 放回" % trial_id)
     gripper_set(mc, 0, args.grip_speed)
     time.sleep(float(args.release_wait))
-    require_open(mc, grip["open"])
+    require_open(mc, grip["open"], timeout=max(1.5, float(args.release_wait)))
     back_to_obs()
     if win is not None:
         win.pump(cap, "trial %d  done  OK" % trial_id)

@@ -36,7 +36,10 @@ class Board(Robot):
             self.manual = joints
             self.events.append(("jog", joints))
             return 1
-        return super().send_angles(joints, speed)
+        result = super().send_angles(joints, speed)
+        if hasattr(self, "manual"):
+            self.manual = list(joints)
+        return result
 
     def get_angles(self):
         return getattr(self, "manual", super().get_angles())
@@ -54,7 +57,7 @@ class Video(Camera):
         return ok, img
 
 
-def exercise(task, group, argv, fault=""):
+def exercise(task, group, argv, fault="", *, expected=None, confirmations=None):
     clock = BatchClock()
     board = Board(fault)
     if argv[0] == "manual":
@@ -62,6 +65,8 @@ def exercise(task, group, argv, fault=""):
         board.pose[3] = -180.
     view = Mock(enabled=True, last_key="enter")
     view.wait_confirm.return_value = True
+    if confirmations is not None:
+        view.wait_confirm.side_effect = confirmations
     keys = iter([ord("q"), ord("a"), ord("x")])
     view.show.side_effect = lambda *args: next(keys, 255)
     def camera(index):
@@ -83,7 +88,9 @@ def exercise(task, group, argv, fault=""):
             connect = stack.enter_context(patch.object(robot_link, "connect_robot", return_value=board))
             stack.enter_context(patch.object(sys, "argv", [task.__file__, *argv]))
             result = task.main()
-            assert result == int(bool(fault)), (argv, result)
+            assert result == (int(bool(fault)) if expected is None else expected), (argv, result)
+            if expected is not None:
+                return board
             if fault in ("later", "descent"):
                 assert board.events[-1] == ("stop",)
                 assert board.events[-2][0] == "move"
@@ -95,7 +102,7 @@ def exercise(task, group, argv, fault=""):
                     assert sum(e[0]=="move" and e[2]==1 for e in board.events)==1
             elif fault:
                 assert [event[0] for event in board.events] == ["move", "stop"], board.events
-            elif argv[0] == "analyze" or (group == "08" and argv == ["probe"]):
+            elif argv[0] == "export" or (group == "08" and argv == ["probe"]):
                 connect.assert_not_called()
             else:
                 assert board.closed and not any(e[0] == "stop" for e in board.events)
@@ -105,6 +112,14 @@ def exercise(task, group, argv, fault=""):
         print(log.getvalue()[-1300:])
         raise
     print("PASS", group, *argv, fault, flush=True)
+
+
+def check_csv_files(folder, group):
+    expected = {"raw.csv", "trace.csv"} if group == "10" else {"raw.csv"}
+    for run in (folder/"data"/"runs").iterdir():
+        names = {p.name for p in run.iterdir()}
+        assert not names or names == expected, (group, run, names)
+        assert all(p.is_file() for p in run.iterdir())
 
 
 def run(group, dest, defaults=False):
@@ -121,15 +136,17 @@ def run(group, dest, defaults=False):
     args = {"08":["--heights", "120,150", "--px-list", "40"], "09":[],
             "10":["--modes","0,1","--gains","0.8"], "11":["--offsets","0"]}[group]
     if defaults:
-        sys.path.insert(0, str(ROOT / "windows"))
+        sys.path.insert(0, str(ROOT / ("console" if (ROOT / "console").is_dir() else "windows")))
         from catalog import ACTIONS
         action = next(a for a in ACTIONS if a.group == group and a.command == "measure")
         exercise(task, group, action.arguments(action.defaults()))
-        with open(task.DEFAULT_CSV, encoding="utf-8-sig", newline="") as f:
+        with open(sorted(folder.glob("data/runs/*/raw.csv"))[-1], encoding="utf-8-sig", newline="") as f:
             rows = list(csv.DictReader(f))
+        assert len(rows) == {"08":96,"09":1,"10":20,"11":8}[group], len(rows)
         assert rows and all(row["success"] == "1" for row in rows), [row for row in rows if row["success"] != "1"][:1]
         print(group, len(rows), "successful default trials", flush=True)
-        exercise(task, group, ["analyze"])
+        exercise(task, group, ["export"])
+        check_csv_files(folder, group)
         return
     exercise(task, group, ["probe"])
     if group == "08":
@@ -139,12 +156,12 @@ def run(group, dest, defaults=False):
     exercise(task, group, ["measure", "--trials", "1", *args])
     if group == "11":
         exercise(task, group, ["manual"])
-    with open(task.DEFAULT_CSV, encoding="utf-8-sig", newline="") as f:
+    with open(sorted(folder.glob("data/runs/*/raw.csv"))[-1], encoding="utf-8-sig", newline="") as f:
         rows = list(csv.DictReader(f))
         assert rows and all(row["success"] == "1" for row in rows), rows[:1]
         print(group, len(rows), "successful trials")
-    exercise(task, group, ["analyze"])
-    assert list(Path(task.RESULT_DIR).glob("*"))
+    exercise(task, group, ["export"])
+    check_csv_files(folder, group)
 
 
 if __name__ == "__main__":

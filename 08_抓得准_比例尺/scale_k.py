@@ -20,7 +20,7 @@
 运行:
     python3 -u scale_k.py probe                  # 只看相机+检测，不动机械臂
     python3 -u scale_k.py probe --move           # 先自动移到观察位，再预览（推荐）
-    python3 -u scale_k.py measure                # 正式测量，追加写 data/scale_k.csv
+    python3 -u scale_k.py measure                # 正式测量，保存到 data/runs/批次编号/raw.csv
     python3 -u scale_k.py measure --trials 4     # 预实验（每方向 4 次）
     python3 -u scale_k.py analyze                # 读 CSV：每高度 k 均值、拟合、对比
     Windows 上运行加 --port COM5（串口号看设备管理器），相机默认 --cam 0
@@ -43,8 +43,7 @@
     这个值不对，高度就不是你以为的高度，太高还会超出臂展导致“未到位”。
 
 输出:
-    data/scale_k.csv            原始数据（公共 8 列 + 扩展列，一行 = 一次移动）
-    data/scale_k_frames/*.jpg   可选：每次移动前后带框的图（加 --save-images）
+    data/runs/批次编号/raw.csv            原始数据（公共 8 列 + 扩展列，一行 = 一次移动）
     result/scale_k_summary.csv  各高度各方向 k 的统计
     result/scale_k_report.txt   分析报告文本
 ========================================================================
@@ -60,6 +59,7 @@ import numpy as np
 import cv2
 
 import common
+from lab_control import vision, batch
 from lab_control import motion, robot_link
 
 STUDENT_ID = "翔宇"
@@ -175,13 +175,13 @@ def move_to_observation(mc, args, label="观察位"):
     return motion.move_to(mc, target, args, label, mode=0, observation=True)
 
 
-def move_checked(mc, target, args, label, *, horizontal=True):
-    actual = motion.move_to(mc, target, args, label, mode=1, pos_tol=1.5, horizontal=horizontal)
+def move_checked(mc, target, args, label, *, horizontal=True, base=False):
+    actual = motion.move_to(mc, target, args, label, mode=1, pos_tol=motion.VISION_XY_TOL, horizontal=horizontal, observation=base)
     return actual
 
 def confirm(prompt):
     """
-    等待回车确认；输入 q 返回 False（跳过当前高度）。非交互终端直接通过。
+    等待回车确认；输入 q 返回 False（跳过当前高度）。非交互终端拒绝自动确认。
 
     参数:
         prompt —— 提示文字
@@ -189,7 +189,7 @@ def confirm(prompt):
         True 继续 / False 跳过
     """
     if not sys.stdin.isatty():
-        return True
+        raise RuntimeError("需使用交互终端或控制台确认")
     try:
         answer = input(prompt).strip().lower()
     except (EOFError, KeyboardInterrupt):
@@ -287,12 +287,12 @@ class MeasureView:
         说明:
             先打印一次 prompt，再边刷新画面边等确认。按键只对当前有焦点的窗口生效：
             画面窗口里按 回车/空格 开始、q 跳过；终端里按 回车 开始、输入 q 回车 跳过。
-            非交互终端直接通过；Ctrl+C 照常抛给外层停止机械臂。
+            非交互终端拒绝自动确认；Ctrl+C 照常抛给外层停止机械臂。
         """
         if not self.enabled:
             return confirm(prompt)
         if not sys.stdin.isatty():
-            return True
+            raise RuntimeError("需使用交互终端或控制台确认")
         common.log(prompt)
         while True:
             if not self.enabled:
@@ -304,7 +304,11 @@ class MeasureView:
                 return False
             ch = _poll_stdin()
             if ch is not None:
-                return ch.strip().lower() != "q"
+                c = ch.strip().lower()
+                if c == "q":
+                    return False
+                if ch in ("\r", "\n", " ") or c == "":
+                    return True
             time.sleep(0.02)
 
     def close(self):
@@ -324,15 +328,21 @@ class MeasureView:
         self.enabled = False
 
 
+_STDIN_BUF = ""
+
+
 def _poll_stdin():
     """
     非阻塞查看终端是否有输入（配合窗口刷新，避免 input() 卡住画面）。
 
     返回:
-        有输入时返回读到的字符或一行（可能带换行）；没有返回 None
+        Linux: 输入完整一行（含换行）时返回该行，否则返回 None；
+        Windows: 有按键时返回单字符（回车统一成 "\\n"），否则返回 None
     说明:
-        Windows 用 msvcrt，Linux/WSL 用 select + readline；只用于轮询。
+        只做非阻塞轮询，绝不能阻塞窗口刷新循环。
+        Linux 必须逐字节 os.read，不能用 sys.stdin.readline()（行缓冲下会卡住）。
     """
+    global _STDIN_BUF
     if hasattr(sys.stdin, "read_gui_key"):
         return None  # GUI 按键由预览窗口读取，避免抢读停止请求
     if os.name == "nt":
@@ -340,6 +350,9 @@ def _poll_stdin():
             import msvcrt
             if msvcrt.kbhit():
                 ch = msvcrt.getwch()
+                if ch in ("\x00", "\xe0"):
+                    msvcrt.getwch()
+                    return None
                 return "\n" if ch in ("\r", "\n") else ch
         except Exception:
             return None
@@ -347,51 +360,25 @@ def _poll_stdin():
     try:
         import select
         ready, _, _ = select.select([sys.stdin], [], [], 0)
+        if not ready:
+            return None
+        data = os.read(sys.stdin.fileno(), 1)
     except Exception:
         return None
-    if ready:
-        try:
-            return sys.stdin.readline()
-        except Exception:
-            return None
+    if not data:
+        return None
+    ch = data.decode("utf-8", "ignore")
+    if ch in ("\r", "\n"):
+        line = _STDIN_BUF + "\n"
+        _STDIN_BUF = ""
+        return line
+    _STDIN_BUF += ch
     return None
 
 
 def capture_green(cap, settle=0.12, tries=5, stable_px=3.0):
-    """
-    抓一帧“新鲜且稳定”的画面并检测绿色方块。
-
-    参数:
-        cap      —— 已打开的相机
-        settle   —— 两次取图之间间隔（秒）
-        tries    —— 最多取几次图来确认稳定
-        stable_px—— 连续两帧检测中心差小于这个值（像素）才算稳定
-    返回:
-        (frame, det)；det 为 None 表示没检测到
-    说明:
-        先连续抓帧 CAP_FLUSH_SEC 秒把缓冲里的旧帧排空（相机画面常比机械臂慢一拍，
-        只丢 2 帧不够，会拍到上一帧位置导致 k 乱跳）；再连拍两帧，
-        检测中心基本不动才返回，否则继续排空重试。
-    """
-    common.flush_camera(cap, CAP_FLUSH_SEC)
-    frame = None
-    det = None
-    prev = None
-    have_prev = False
-    for _ in range(max(1, int(tries))):
-        time.sleep(settle)
-        frame = common.grab_frame(cap, discard=0)
-        det = common.detect_green(frame)
-        if have_prev:
-            if prev is None and det is None:
-                break
-            if prev is not None and det is not None:
-                if (abs(det["u"] - prev["u"]) <= stable_px
-                        and abs(det["v"] - prev["v"]) <= stable_px):
-                    break
-        prev = det
-        have_prev = True
-    return frame, det
+    return vision.stable_capture(cap, common, common.detect_green, time,
+                                 CAP_FLUSH_SEC, settle, tries, stable_px)
 
 
 def image_axis_of(axis, args):
@@ -433,7 +420,7 @@ def make_plan(px_list, trials):
 # 粗测比例尺（决定每次移动多少毫米）
 # --------------------------------------------------------------------------
 
-def rough_scale(mc, cap, args, height, view=None):
+def rough_scale(mc, cap, args, height, view=None, coords0=None):
     """
     在某个高度先小走一步，粗测当前比例尺，用来把"目标像素幅值"换算成毫米步长。
 
@@ -453,7 +440,8 @@ def rough_scale(mc, cap, args, height, view=None):
     """
     z_cmd = args.table_z + height
     base_pose = pose_at(args.base_x, args.base_y, z_cmd, args)
-    coords0 = move_checked(mc, base_pose, args, "粗测 %.0fmm 基准位" % height)
+    if coords0 is None:
+        coords0 = move_checked(mc, base_pose, args, "粗测 %.0fmm 基准位" % height, base=True)
 
     frame0, det0 = capture_green(cap)
     if view is not None:
@@ -466,7 +454,7 @@ def rough_scale(mc, cap, args, height, view=None):
 
     for sign in (+1, -1):
         target = pose_at(coords0[0] + sign * args.probe_mm, coords0[1], z_cmd, args)
-        move_checked(
+        coords_moved = move_checked(
             mc, target, args, "粗测 %+0.1fmm" % (sign * args.probe_mm))
         frame1, det1 = capture_green(cap)
         if view is not None:
@@ -490,8 +478,12 @@ def rough_scale(mc, cap, args, height, view=None):
                        % (cfg_col, du, dv, cfg_col, other_col, cfg_col))
             return None
 
+        moved_actual = abs(coords_moved[0] - coords0[0])
+        if moved_actual < 0.5 * args.probe_mm:
+            common.log("[位移不足] 粗测设定 %+0.1fmm，实际位移 %.2fmm" % (sign * args.probe_mm, moved_actual))
+            return None
         if abs(shift_cfg) >= 10.0:
-            return args.probe_mm / abs(shift_cfg)
+            return moved_actual / abs(shift_cfg)
     return None
 
 
@@ -535,7 +527,7 @@ def run_one_trial(mc, cap, args, height, trial_id, axis, px_target, sign, step_m
 
     # 1) 回基准位，读坐标 + 看绿色方块
     coords0 = move_checked(
-        mc, base_pose, args, "trial %d 回基准位" % trial_id)
+        mc, base_pose, args, "trial %d 回基准位" % trial_id, base=True)
     frame0, det0 = capture_green(cap)
     if view is not None:
         view.show(frame0, det0, "h=%.0fmm trial %d  %s %+0.1fmm  base"
@@ -546,6 +538,9 @@ def run_one_trial(mc, cap, args, height, trial_id, axis, px_target, sign, step_m
     row["step_mm"] = common.fmt_num(dx_cmd + dy_cmd, 2)
     row["z_tcp_actual"] = common.fmt_num(coords0[2], 2)
 
+    if det0 is None:
+        row["notes"] = "移动前目标不稳定或丢失，未进行横移"
+        return row, False
     # 2) 走已知毫米数
     target = pose_at(coords0[0] + dx_cmd, coords0[1] + dy_cmd, z_cmd, args)
     coords1 = move_checked(
@@ -563,6 +558,9 @@ def run_one_trial(mc, cap, args, height, trial_id, axis, px_target, sign, step_m
     row["delta_y"] = common.fmt_num(delta_y, 3)
 
     # 3) 算 k
+    residual = math.hypot(delta_x - dx_cmd, delta_y - dy_cmd)
+    if residual > 1.5:
+        notes.append("水平残差 %.2f mm，采用实测位移" % residual)
     ok = True
     if det0 is None or det1 is None:
         ok = False
@@ -587,7 +585,7 @@ def run_one_trial(mc, cap, args, height, trial_id, axis, px_target, sign, step_m
         if abs(px_shift) < args.min_shift:
             ok = False
             notes.append("像素变化太小(%.1f px)" % px_shift)
-        elif abs(moved) < 0.5 * step_mm:
+        elif sign * moved < 0.5 * step_mm:
             ok = False
             notes.append("机械臂位移不足(%.2f mm)" % moved)
         else:
@@ -604,24 +602,6 @@ def run_one_trial(mc, cap, args, height, trial_id, axis, px_target, sign, step_m
 
     row["success"] = 1 if ok else 0
 
-    # 4) 可选：保存前后带检测框的图，供课后核对
-    if args.save_images:
-        common.ensure_dir(FRAME_DIR)
-        tag = "h%03d_t%03d_%s_%s" % (int(round(height)), trial_id, axis, "p" if sign > 0 else "m")
-        try:
-            # Windows 下 cv2.imwrite 不支持中文路径，改用 imencode + tofile
-            for prefix, img in (
-                ("before_", common.draw_detection(frame0.copy(), det0)),
-                ("after_", common.draw_detection(frame1.copy(), det1)),
-            ):
-                out_path = os.path.join(FRAME_DIR, prefix + tag + ".jpg")
-                ok_enc, buf = cv2.imencode(".jpg", img)
-                if not ok_enc:
-                    raise RuntimeError("图像编码失败: %s" % out_path)
-                buf.tofile(out_path)
-        except Exception as exc:
-            notes.append("存图失败:%s" % exc)
-
     row["notes"] = "；".join(notes)
     return row, ok
 
@@ -631,11 +611,11 @@ def run_one_trial(mc, cap, args, height, trial_id, axis, px_target, sign, step_m
 # --------------------------------------------------------------------------
 
 def open_optional_gripper(mc):
-    value = mc.get_gripper_value()
-    if type(value) is not int or not 0 <= value <= 100:
+    from lab_control.gripper import gripper_set, read_gripper
+    value = read_gripper(mc, retries=3)
+    if value is None:
         common.log("[提示] 未检测到可用夹爪，跳过张爪")
         return
-    from lab_control.gripper import gripper_set
     gripper_set(mc, 0, 50)
 
 @robot_link.controlled
@@ -689,7 +669,7 @@ def cmd_probe(args, mc):
 @robot_link.controlled
 def cmd_measure(args, mc):
     """
-    measure 子命令：四个高度 × 两个方向 × N 次，自动测量并追加写入 CSV。
+    measure 子命令：四个高度 × 两个方向 × N 次，自动测量并分批保存到 CSV。
 
     参数:
         args —— 命令行参数
@@ -734,7 +714,7 @@ def cmd_measure(args, mc):
     common.log("  桌面 z=%.1f  高度档位 %s mm  →  末端 z %s"
                % (args.table_z, ",".join("%.0f" % h for h in heights),
                   ",".join("%.1f" % z for z in zs)))
-    common.log("  每个高度: X/Y 两方向 × %d 次 = %d 次，共 %d 次（约 %.0f 分钟）"
+    common.log("  每个高度: X/Y 两方向 × %d 次 = %d 次，计划 %d 次（粗估 %.0f 分钟）"
                % (len(plan), 2 * len(plan), total, minutes))
     common.log("  数据文件: %s" % args.csv)
     common.log_calibration(calib)
@@ -744,19 +724,23 @@ def cmd_measure(args, mc):
     move_to_observation(mc, args)
     open_optional_gripper(mc)
 
-    cap = common.open_camera(args.cam)
-    common.log("[相机] 已打开")
-    view = MeasureView()
-    if view.enabled:
-        common.log("[预览] 已打开：绿框=绿色方块，红点=中心，黄十字=画面中心")
-        common.log("[交互] 等确认时：画面窗口按 回车/空格 开始、q 跳过；终端按 回车 开始、输入 q 回车 跳过")
-        common.log("       按键只认当前有焦点的窗口；Ctrl+C 随时停止")
-    view.pump(cap, "ready")
-
+    cap = None
+    view = None
     done = 0
     ok_count = 0
     try:
+        cap = common.open_camera(args.cam)
+        common.log("[相机] 已打开")
+        view = MeasureView()
+        if view.enabled:
+            common.log("[预览] 已打开：绿框=绿色方块，红点=中心，黄十字=画面中心")
+            common.log("[交互] 等确认时：画面窗口按 回车/空格 开始、q 跳过；终端按 回车 开始、输入 q 回车 跳过")
+            common.log("       按键只认当前有焦点的窗口；Ctrl+C 随时停止")
+        view.pump(cap, "ready")
+
         for h in heights:
+            if not args.run.pending(h):
+                continue
             z_cmd = args.table_z + h
             if not args.yes:
                 prompt = ("高度 %.0f mm：确认绿色方块在画面中央附近。"
@@ -768,10 +752,10 @@ def cmd_measure(args, mc):
                     continue
                 common.log("[开始] 高度 %.0f mm" % h)
 
-            # 先到当前高度的基准位，确认真的到位（失败取消后续步骤）
+            # 先到当前高度的基准位，确认真的到位（失败取消后续步骤）；Z 允许 3mm 稳态误差。
             base_pose = pose_at(args.base_x, args.base_y, z_cmd, args)
-            c0 = move_checked(mc, base_pose, args, "高度 %.0fmm 基准位" % h, horizontal=False)
-            k_rough = rough_scale(mc, cap, args, h, view=view)
+            c0 = move_checked(mc, base_pose, args, "高度 %.0fmm 基准位" % h, horizontal=True)
+            k_rough = rough_scale(mc, cap, args, h, view=view, coords0=c0)
             if k_rough is None:
                 common.log("[跳过] 高度 %.0fmm 粗测失败：绿色方块没看到、移动后出画面，"
                            "或相机方向与 --x-image-axis 不符（看上面的提示）" % h)
@@ -783,13 +767,15 @@ def cmd_measure(args, mc):
 
             for axis in ("X", "Y"):
                 img_col = image_axis_of(axis, args)
-                for (px_target, sign) in plan:
+                for k, (px_target, sign) in enumerate(plan):
+                    if not args.run.pending(h, axis, k):
+                        continue
                     step_mm = max(round(px_target * k_rough, 1), 1.0)
                     step_mm = min(step_mm, float(args.max_step_mm))
-                    trial_id = common.next_trial_id(args.csv)
+                    trial_id = args.run.begin(h, axis, k)
                     row, ok = run_one_trial(mc, cap, args, h, trial_id, axis, px_target,
                                             sign, step_mm, view=view)
-                    common.append_row(args.csv, FIELDS, row)
+                    args.run.commit(row)
                     done += 1
                     if ok:
                         ok_count += 1
@@ -805,14 +791,15 @@ def cmd_measure(args, mc):
                                   row.get("k_mm_per_px") or "-", tail))
         move_to_observation(mc, args, label="收尾观察位")
     finally:
-        cap.release()
-        view.close()
+        if cap is not None:
+            cap.release()
+        if view is not None:
+            view.close()
         common.log("")
         common.log("=" * 62)
         common.log("结束：本次记录 %d 次，成功 %d 次，失败 %d 次"
                    % (done, ok_count, done - ok_count))
-        common.log("数据已保存：%s" % args.csv)
-        common.log("下一步：python3 -u scale_k.py analyze")
+
         common.log("=" * 62)
     return 0
 
@@ -968,6 +955,7 @@ def cmd_analyze(args):
         % ",".join("%.0f" % h for h in sorted(set(h for h, _, _ in data))))
 
     # 写结果文件
+    RESULT_DIR = args.result_dir
     common.ensure_dir(RESULT_DIR)
     summary_path = os.path.join(RESULT_DIR, "scale_k_summary.csv")
     with open(summary_path, "w", encoding="utf-8-sig", newline="") as f:
@@ -1035,7 +1023,7 @@ def build_parser():
                          help="先把机械臂自动移到观察位（最高高度档 + 10mm）再预览")
     p_probe.add_argument("--speed", type=int, default=10, help="移动到观察位的速度 1~100，默认 10")
 
-    p_measure = sub.add_parser("measure", help="正式测量并追加写入 CSV（会让机械臂运动）")
+    p_measure = sub.add_parser("measure", help="正式测量并分批保存到 CSV（会让机械臂运动）")
     add_robot_args(p_measure)
     add_cam_args(p_measure)
     p_measure.add_argument("--heights", default=DEFAULT_HEIGHTS,
@@ -1074,15 +1062,14 @@ def build_parser():
     p_measure.add_argument("--object", default=DEFAULT_OBJECT,
                            help="写入 CSV 的 object_type，默认 %s" % DEFAULT_OBJECT)
     p_measure.add_argument("--csv", default=DEFAULT_CSV,
-                           help="数据文件路径，默认 data/scale_k.csv")
-    p_measure.add_argument("--save-images", action="store_true",
-                           help="保存每次移动前后带检测框的图片（data/scale_k_frames/）")
+                           help="批次默认独立存储，可指定 CSV 文件")
     p_measure.add_argument("--yes", action="store_true",
                            help="每个高度开始时不再等待回车确认")
 
     p_analyze = sub.add_parser("analyze", help="分析 CSV：每高度 k 均值、拟合、对比")
-    p_analyze.add_argument("--csv", default=DEFAULT_CSV, help="数据文件路径，默认 data/scale_k.csv")
+    p_analyze.add_argument("--csv", default=DEFAULT_CSV, help="批次默认独立存储，可指定 CSV 文件")
 
+    batch.options(sub)
     return parser
 
 
@@ -1098,9 +1085,9 @@ def main():
     if args.cmd == "probe":
         return cmd_probe(args)
     if args.cmd == "measure":
-        return cmd_measure(args)
-    if args.cmd == "analyze":
-        return cmd_analyze(args)
+        return batch.execute(globals(), "08", args, cmd_measure)
+    if args.cmd in ("export", "analyze"):
+        return batch.execute(globals(), "08", args)
     parser.print_help()
     return 0
 

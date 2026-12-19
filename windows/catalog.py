@@ -43,7 +43,7 @@ class Action:
             return "S"
         if self.command == "observe":
             return "R"
-        if self.command in ("analyze","sample"):
+        if self.command in ("export","sample"):
             return ""
         if self.group == "08" and self.command == "probe":
             return "C"
@@ -75,7 +75,7 @@ class Action:
         args = self.command.split() if self.command != "sample" else []
         for f in self.fields.split():
             label, _, low, high = FIELDS[f]
-            parts = params[f].replace("，",",").replace(" ","").split(",")
+            parts = [x.strip() for x in params[f].replace("，",",").split(",")]
             try:
                 if f not in ("heights","offsets","modes","gains") and len(parts) != 1:
                     raise ValueError
@@ -86,12 +86,17 @@ class Action:
             except ValueError:
                 raise ValueError(f"请检查「{label}」，范围 {low} – {high}，分组用逗号隔开。") from None
             args.extend(["--"+f, ",".join(parts)])
-        if "obs-z" in params and "grasp-z" in params and float(params["grasp-z"]) >= float(params["obs-z"]):
-            raise ValueError("抓取高度需要低于观察高度。")
+        if "obs-z" in params and "grasp-z" in params and float(params["obs-z"]) <= float(params["grasp-z"]) + 30:
+            raise ValueError("观察高度需要比抓取高度高出 30 mm 以上。")
+        if params.get("_batch") and self.command in ("measure", "export"):
+            args.extend(["--resume" if self.command=="measure" else "--batch", params["_batch"]])
+        if self.command in ("manual","measure") and self.group in ("09","11"):
+            if float(params["grasp-z"]) + 60 > float(params["obs-z"]):
+                raise ValueError("观察高度应覆盖抓取高度加 60 mm 抬升距离。")
         return args
 
 
-ANALYSIS = "读取本任务 data 文件夹中的默认 CSV，生成统计结果。请先完成采集。"
+CSV_RECOVERY = "从已保存的试验记录补全本实验缺失的 CSV。无需连接设备。"
 ACTIONS = [
     Action("1","通信诊断","读取六个关节的实际角度，检查 USB 串口和控制器应答。机械臂保持静止。"),
     Action("3","软归零","六轴转向 0°，机械臂应恢复竖直。零点标定不会改变。"),
@@ -110,20 +115,20 @@ ACTIONS = [
     Action("15","新样本质检","检查 portable_data 内新拍的标定图像，并输出标注图。"),
     Action("16","求解手眼关系","读取新图像与位姿，生成 handeye_result.json。不会覆写 08–11 的标定。"),
     Action("16","随包样本验证","用 21 组随包样本离线求解，并检查实验依赖。结果写入临时目录。","sample"),
-    Action("17","绿色目标检测","只用相机检查绿色方块。移动方块时，画面应显示跟随目标的标记。","probe"),
+    Action("17","绿色目标检测","只用相机检查绿色方块。移动方块时，画面应显示跟随目标的标记。按 Q 退出。","probe"),
     Action("17","移至观察位检测","机械臂移向观察位并尝试张开夹爪，画面显示目标检测标记。","probe --move","speed"),
     Action("17","采集比例尺","先到观察位，检测到夹爪后张开。机械臂依次到达多个高度，并沿 X、Y 移动测量像素比例。请核对桌面高度。","measure","heights trials speed"),
-    Action("17","离线分析",ANALYSIS,"analyze"),
+    Action("17","恢复 CSV",CSV_RECOVERY,"export"),
     Action("18","对中与空夹测试","先以关节模式前往 X 220、Y 0 和设定的观察高度，夹爪保持原状。停稳后开相机，确认后测空夹并对中，不下降抓取。","probe","obs-z speed"),
     Action("18","偏移抓取实验","先以关节模式前往 X 220、Y 0 和设定的观察高度，夹爪保持原状。停稳后开相机。确认后测空夹、对中、下降、合爪、提升并放回。先核对实际抓取高度。","measure","offsets trials grasp-z obs-z speed"),
-    Action("18","离线分析",ANALYSIS,"analyze"),
+    Action("18","恢复 CSV",CSV_RECOVERY,"export"),
     Action("19","单次对中","移到观察位后小幅探测，再按指定增益和模式对中绿色方块。模式 0 关节，1 直线。","probe","align-gain mode speed"),
     Action("19","增益收敛实验","按增益和运动模式分组重复对中，记录误差变化与轨迹。","measure","gains modes trials speed"),
-    Action("19","离线分析",ANALYSIS,"analyze"),
-    Action("20","金桔对中测试","移到观察位对中金桔并检查夹爪。请先完成桌面高度和手眼标定。","probe","obs-z speed"),
-    Action("20","手动定位抓取","先到观察位，确认后标定夹爪。用点动按钮调整视角。X 将交给自动对中和抓取，夹爪随后会下降、闭合并提升。","manual","jog-step grasp-z obs-z speed"),
+    Action("19","恢复 CSV",CSV_RECOVERY,"export"),
+    Action("20","金桔对中测试","移到观察位后进行空夹开合标定和金桔对中，不下降抓取。请先完成桌面高度和手眼标定。","probe","obs-z speed"),
+    Action("20","手动定位抓取","在当前姿态打开夹爪，再手动点动。按 X 后回正到观察高度，空夹标定、对中、下降、闭合、提升并放回。","manual","jog-step grasp-z obs-z speed"),
     Action("20","金桔抓取实验","先到观察位，确认后标定夹爪、对中、下降、合爪、提升、保持并放回。先核对抓取高度。","measure","offsets trials grasp-z obs-z speed"),
-    Action("20","离线分析",ANALYSIS,"analyze"),
+    Action("20","恢复 CSV",CSV_RECOVERY,"export"),
     # Keep existing worker indices stable for consoles opened before the update.
     Action("18","只读诊断与试算","读取电源、暂停、伺服、规划角和实测位姿，检查观察位逆解与限位。不会清错、解除暂停或驱动机械臂。","inspect","obs-z"),
     Action("18","只到观察位","仅控制六轴到 X 220、Y 0 和设定高度。从零位出发，大臂会向前弯，腕部会大幅旋转。确认空载和线缆余量。保持目标位，不开相机、不动夹爪。","observe","obs-z speed"),

@@ -1,39 +1,36 @@
-# Experiments 08–11 update · v1.0.1
+# myCobot 08–11 独立实验指南 · v1.1.0
 
-For new installations, download the full ZIP for your platform. For **v1.0.0**, use [myCobot-08-11-update-v1.0.1.zip](https://github.com/lizibai0319-sys/myCobot-280-Lab/releases/download/v1.0.1/myCobot-08-11-update-v1.0.1.zip). The update contains Python code and this guide. It contains no calibration, images or trial data.
+独立操作单  ·  [08 比例尺](lab-08.md)  ·  [09 偏移抓取](lab-09.md)  ·  [10 增益对中](lab-10.md)
 
-1. End any task, close the console and back up your installation.
-2. Extract the patch. Copy its **lab_control** folder next to your existing numbered folders. Copy both .py files from each patch folder (08, 09, 10 and 11) into the matching installed folder.
-3. Copy the three .py files in **ui** into **windows** on Windows or **console** on Mac. Replace matching files only. Do not replace entire folders.
-4. Restart the console. In 09, choose **只读诊断与试算** to inspect power, pause, servo state, planned and measured values, joint limits and the observation solution. This check does not clear faults, resume or move the arm. If your USB serial port is missing, check the controller display and the base USB data connection first.
+## 启动和分工
 
-### Choosing an experiment
+完整离线包解压到可写目录。Windows 双击 START.cmd，Mac 双击 START.command。08、09、10 分别由各自的同学操作。各实验读取自己目录下的 calibration.json，各自保存原始 CSV。只启动选中实验，组内自动重复。共享同一台机械臂时一次只开一个控制程序。
 
-- **08** measures image scale from a green target. Only the camera is used for **绿色目标检测**. Check clearance at the lowest height before starting measurements.
-- **09** measures how deliberate offsets affect grasping. Start with the read-only option above.
-- **10** compares gains and movement modes while aligning to a green target. It does not use the gripper.
-- **11** uses orange fruit. The manual operation waits for jog input and X before automatic grasping. The other two hardware operations move to observation first.
-- Select **离线分析** after collection in each experiment to generate reports from that folder's data.
+先确认底座、线缆、夹爪和活动空间，确认操作员在场并可随时断电。检查串口、外接相机及安装位置。先用 01 做通信诊断。09 的「只读诊断与试算」不驱动机械臂。除明确标注只读、仅相机或离线的操作外，检测也可能运动。Esc 请求停止，未确认停止时请勿重新启动或进入运动范围。自动恢复仅允许静止时的暂停和 32–34 号规划错误，新故障将中止流程。
 
-### Experiment 09
+## 选择自己的实验
 
-**只到观察位** moves only the arm. Before confirming, secure the base, empty the gripper, check the full path and cable slack, stay outside the working area and keep a physical cutoff in reach. From home the arm bends forward and the wrist rotates substantially. The default target is XYZ (220, 0, 190) mm and RPY (180, 0, 45) degrees. The controller is set to interpolation mode. Check the measured pose and the **观察位已到位** log.
+先选择采集操作，用「小样试跑」检查一次。确认轨迹、读数与图像正常，再选「正式分组」。两按钮只填参数，需另点启动。组内确认后会连续运行，跳过一组用 Q，取消整个任务用 Esc。
 
-**偏移抓取实验** runs a complete trial. Verify your table, camera calibration and grasp height first. Defaults are speed 10, one trial and zero offset. The camera opens after the arm settles. Confirm the green block from outside the workspace. The gripper opens, closes and reopens for calibration before the X/Y probes. Follow the object and offset prompts. **对中与空夹测试** checks alignment without descending to grasp.
+| 实验 | 小样 | 正式分组 | 单独核对 |
+|---|---|---|---|
+| 08 比例尺 | 120 mm，X、Y 各一次 | 90、120、150、180 mm，各轴各 12 次，共 96 次 | 先用绿色目标检测。必须核对最低高度的净空，尤其装有夹爪时。 |
+| 09 偏移 | 0 mm 一次 | 0、1、3、5 mm 各 8 次，共 32 次 | 先试算、到观察位，再做对中与空夹测试。 |
+| 10 增益 | 直线，增益 0.8 一次 | 关节与直线两种模式，增益 0.4 和 0.8，每组 5 次，共 20 次 | 绿色方块固定，全程不使用夹爪。 |
+| 11 金桔 | 0 mm 一次 | 0 mm 共 8 次 | 手动模式会先在原姿态张开夹爪，按 X 后自动回正和抓取，单独记录。 |
 
-If a command is acknowledged but the pose does not change, the program requests a stop after three seconds. Save the log. A communication or motion fault aborts the batch without an automatic return or release. Esc requests a software stop. This update has passed offline tests. The controller reached observation in a user-run test, then lost pose feedback during the X probe. The subsequent stop was unconfirmed. The new handling has been tested offline, not through a complete physical trial.
+09 和 11 需要空载的自适应夹爪。确认手眼标定属于当前相机和安装位置。抓取高度 111.7 mm 只是初始参数，须分别核对方块和金桔的抓取位置。默认抬升 60 mm，观察高度需覆盖抬升终点。逆解检查只能确认离散目标，不能排除路径碰撞。
 
-After a single missing pose during motion, the controller state must be valid before one new read. Missing feedback is never counted as arrival. If the log shows **停止未确认**, keep clear and use a physical cutoff if the robot may still be moving. Do not restart until the machine is stationary and communication has been checked.
+## 数据和续跑
 
-## 中文更新方法
+各自的实验目录下，打开 data/runs/批次编号。每次新建批次都保留旧数据，试跑不混入正式采集。运行期间请关闭占用 CSV 的 Excel 窗口。
 
-1. 结束任务，关闭控制台，备份原安装目录。解压小补丁。
-2. 把 **lab_control** 文件夹复制到原安装目录，与编号目录并列。将补丁 08、09、10、11 四个目录中各自的 **2 个 .py 文件** 复制到原对应目录。把 **ui** 内的 **3 个 .py 文件** 全部复制到 Windows 版的 **windows** 或 Mac 版的 **console**。只替换同名文件，保留原文件夹、标定和数据。
-3. 重启控制台，在 09 选「只读诊断与试算」。此项不清错、不解除暂停、不运动。若找不到 USB 串口，先核实底座显示和 USB 数据连接。
-4. 「只到观察位」会驱动六轴，不操作相机和夹爪。确认底座固定、夹爪空载、线缆和整段路径无干涉，人在活动范围外且随时能断电。从零位出发，大臂会向前弯、腕部会明显转动。默认位置 (220, 0, 190) mm，姿态 (180, 0, 45)°。程序会切到插补模式。请核对「观察位已到位」和实测值。
-5. 完整抓取选「偏移抓取实验」，默认速度参数 10、零偏移、一次。先核实相机、标定、桌面和抓取高度。机械臂停稳后开相机，确认绿色方块和工作区后再点「继续」。随后进行空夹标定、X/Y 粗测、物体和偏移确认、对中、抓取、提升、放回。「对中与空夹测试」不下降抓取。
+- 08、09、11 只需取走 `raw.csv`，每次试验一行。10 请同时取走 `raw.csv` 和 `trace.csv`，后者记录各次观测和移动，用 trial_id 对应同一次试验。采集结束不生成汇总、图像或报告。
+- 每次完成试验就写入 CSV。08 无效测量保留并列为待补。09、11 对中失败会保留记录并中止后续动作。夹空、滑落、未收敛等结果照常记录。夹爪读数是自动判据，破损仍需人工确认。
+- `data/.state` 单独保存中断恢复所需的配置、进度和记录。需要续跑的电脑请保留此目录。关闭占用 CSV 的软件后，可在本实验选择「恢复 CSV」并指定批次，离线补全已提交的记录。此操作不会连接机械臂。
+- 处理完中断原因、确认静止、夹爪空载和工作区安全后，在原实验的采集操作选择旧批次。参数、设备与标定需一致。重新启动会重新检查设备和粗测，从未完成的试验开始。
+- 命令行续跑使用原 measure 参数加 `--resume 批次编号`。默认路径可用 `export --batch 批次编号` 恢复 CSV。显式指定 --csv 需为新路径，10 可再指定 --trace-csv，续跑时使用相同路径。
 
-若控制器应答后 3 秒仍无实测位移，程序会请求停止。请保留日志，避免连续重试。通信或运动异常时不自动开爪或返回。Esc 是软件停止请求。实机已到过观察位，但 X 粗测时出现过位姿丢失和停止未确认。新版已离线验证，完整实机抓取尚未验证。若出现「停止未确认」，请远离运动范围，必要时立即使用现场急停或安全断电。确认设备静止并排查通信前请勿再次启动。
+## 仅更新代码
 
-
-08 的「绿色目标检测」只用相机。采集时先确认最低高度下夹爪和桌面不会接触。10 比较关节、直线两种运动模式下的对中增益。11 用金桔，手动模式点动后按 X 才交给自动抓取。四项分别通过「离线分析」生成结果。请核对设备安装和实际标定，模拟验证不代表实机已经到位。
+已有完整运行环境的电脑可以使用小更新包。关闭程序并备份。将 lab_control 和四个编号目录中的文件分别复制到对应目录，仅替换同名文件。将 ui 中的文件复制到 Windows 的 windows 或 Mac 的 console 文件夹。保留原有标定和数据，切勿删除整个目录。首次使用推荐直接下载完整离线包。

@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 unset PYTHONHOME PYTHONPATH PYTHONSTARTUP VIRTUAL_ENV CONDA_PREFIX __PYVENV_LAUNCHER__
 unset QT_PLUGIN_PATH QT_QPA_PLATFORM_PLUGIN_PATH QT_QPA_PLATFORM QML2_IMPORT_PATH
-unset MYCOBOT_HANDEYE_DIR MYCOBOT_PORT MYCOBOT_CAM MYCOBOT_GUI
+unset MYCOBOT_CAMERA_PATH MYCOBOT_HANDEYE_DIR MYCOBOT_PORT MYCOBOT_CAM MYCOBOT_GUI
 export PYTHONNOUSERSITE=1 PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 MPLBACKEND=Agg
 export PIP_CONFIG_FILE=/dev/null
 finish() {
@@ -70,7 +70,10 @@ if [ "$1" = --verify ]; then
     "$py" -B -X utf8 -u console/launcher.py --check
     "$py" -B -X utf8 -u console/simulate.py
     "$py" -B -X utf8 -u console/test_gui.py
-    echo "自检、模拟和界面测试通过。未发送实机指令。"
+    echo "用虚拟设备测试 08–11。临时 CSV 将在验证后自动清理…"
+    "$py" -B -X utf8 -u tests/test_labs.py --defaults
+    "$py" -B -X utf8 -u tests/test_batches.py
+    echo "自检、模拟、界面和 CSV 测试通过。未发送实机指令。"
     if [ -t 0 ]; then read -r -p "按回车退出…" _ || :; fi
 else
     "$py" -B -X utf8 -u console/launcher.py "$@"

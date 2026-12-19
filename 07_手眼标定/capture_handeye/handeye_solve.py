@@ -187,7 +187,7 @@ def main():
         raise RuntimeError("找不到 {0}，请先跑 handeye_capture.py".format(
             cfg.COORDS_JSON))
 
-    with open(cfg.COORDS_JSON) as f:
+    with open(cfg.COORDS_JSON, "r", encoding="utf-8") as f:
         COORDS = json.load(f)
 
     img_paths = sorted(glob.glob(os.path.join(glob.escape(cfg.DATA_DIR), "*.jpg")))
@@ -285,7 +285,7 @@ def main():
         ],
     }
 
-    with open(cfg.RESULT_JSON, "w") as f:
+    with open(cfg.RESULT_JSON, "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2)
 
     print("\n结果已保存: {0}".format(cfg.RESULT_JSON))

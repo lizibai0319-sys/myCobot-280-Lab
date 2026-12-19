@@ -1,5 +1,9 @@
 # 08 抓得准：多高度比例尺 k
 
+**[本实验独立操作单 · 下载、试跑、正式采集、取走 CSV](../docs/lab-08.md)**
+
+本实验独立运行。每个批次独立保存原始 CSV。可从控制台选旧批次续跑，命令行可用 --resume 批次编号。详见 [独立实验指南](../docs/update-09.md)。
+
 请保留同级的 `lab_control` 目录。08–11 共用串口、运动和到位检查。自动实验先到观察位，确认停稳后再打开相机。08 纯相机模式不连接机械臂，11 手动模式先预览并点动。运动指令应答后若持续 3 秒无实测位移，程序会请求停止。异常时不自动换路径或回位。请先核对实际桌面、夹爪和全程净空。
 
 相机装在末端；手越高，离桌面越远，1 像素代表的毫米越多（近大远小）。  
@@ -9,15 +13,14 @@
 k = 实际移动毫米 / 图像移动像素   (mm/px)
 ```
 
-Python 只负责机械臂 + 相机 + 自动写 CSV；分析用 `analyze` 或 Excel。
+Python 只负责机械臂 + 相机 + 自动写 CSV。
 
 | 文件                    | 说明                                                           |
 | ----------------------- | -------------------------------------------------------------- |
-| `scale_k.py`            | 主脚本：`probe` / `measure` / `analyze`                        |
+| `scale_k.py`            | 主脚本：`probe` / `measure` / `export`                        |
 | `common.py`             | 公共模块：连机械臂、相机、绿色方块检测、读标定、CSV 读写       |
 | `calibration.json`      | 相机内参 + 手眼 `T_ee_cam`（程序只读这个；yaml/json 原件备查） |
-| `data/scale_k.csv`      | 原始数据，一行 = 一次移动（运行后生成）                        |
-| `result/`               | `analyze` 生成的汇总与报告                                     |
+| `data/runs/批次编号/raw.csv`      | 原始数据，一行 = 一次移动（运行后生成）                        |
 | `核心函数说明.md`       | 按执行顺序讲解 `scale_k.py` / `common.py` 的核心函数           |
 | `实验逻辑与统计分析.md` | 实验设计、数据清理、统计方法、假设检验与结论写法               |
 
@@ -38,15 +41,13 @@ python3 -u scale_k.py probe --move
 
 # ② 预实验（D2）：4 高度 × 2 方向 × 4 次 = 32 次，约 4 分钟
 python3 -u scale_k.py measure --trials 4 --csv data/scale_k_pilot.csv
-python3 -u scale_k.py analyze --csv data/scale_k_pilot.csv
 
-# ③ 正式（D3）：默认 12 次/方向 = 96 次，约 11 分钟；写 data/scale_k.csv
+# ③ 正式（D3）：默认 12 次/方向 = 96 次，约 11 分钟；写 data/runs/批次编号/raw.csv
 python3 -u scale_k.py measure
-python3 -u scale_k.py analyze
 ```
 
 - `measure` 从任意姿态自动起步：先关节运动到观察位（`[220, 0, z_max+10, 180, 0, 45]`，默认 z=190），再逐高度上下；结束抬回观察位。
-- 每高度开始前停住等回车；中途 `Ctrl+C` 停在原地；数据**追加写**，重跑接着编号，要重新开始就删/改名 CSV。
+- 每高度开始前停住等回车；中途 `Ctrl+C` 停在原地；每次新建独立批次，需补测时明确选择旧批次。
 - 到观察位后，若夹爪读数有效则张开，避免挡镜头；本课题不抓取。
 - `measure` 运行期间常驻 OpenCV 预览窗口（画面 + 绿色方块框/中心点 + 当前高度/进度）；每高度确认时终端会打印提示，窗口里按 回车/空格 开始、`q` 跳过，终端里按 回车 开始、`q` 回车 跳过（按键只认当前焦点的窗口）；无图形界面自动降级为无窗口测量。
 
@@ -61,8 +62,7 @@ python3 -u scale_k.py analyze
 | `--rx/--ry/--rz`    | `180/0/45`             | 固定末端姿态（°）                                               |
 | `--px-list`         | `40,60,80,100,120,140` | 计划覆盖的像素偏移幅值，按粗测 k 自动换算成毫米步长             |
 | `--max-step-mm`     | `40`                   | 单次水平移动上限 (mm)，防出画面/超臂展                          |
-| `--csv`             | `data/scale_k.csv`     | 数据文件名                                                      |
-| `--save-images`     | 关                     | 存移动前后带检测框的图                                          |
+| `--csv`             | `data/runs/批次编号/raw.csv`     | 数据文件名                                                      |
 | `--yes`             | 关                     | 不等回车一口气跑完                                              |
 | `--move`            | 仅 `probe`             | 先自动移到观察位再显示画面                                      |
 
@@ -84,12 +84,6 @@ python3 -u scale_k.py analyze
 
 - `bias_or_gain_setting` 填高度（与 `height_z` 相同）；`success` = 本次测量有效；`damage` 恒 0；异常写 `notes`，失败行保留（`success=0`）。
 - 扩展列：`axis, step_mm, z_tcp_actual, u0, v0, u1, v1, delta_u, delta_v, delta_x, delta_y, k_u, k_v, k_mm_per_px, ground_truth_source`（真值来源恒 `encoder`）；分析用 `k_mm_per_px`。其中 `u0/v0` 是移动前中心的列/行坐标，`delta_u/delta_v` 是横向/纵向像素变化；`k_u/k_v` 按本次移动对应的图像轴写入（默认 X→v、Y→u）。
-
-## 分析输出
-
-各高度各方向的 k 均值/标准差/极值 → 线性拟合 `k = a·z + b`、R²、RMSE → 全场固定 k vs 分高度 k 的 RMSE（H2）→ X/Y 方向对比（各向异性）；写 `result/scale_k_summary.csv`、`result/scale_k_report.txt`。
-
-> 尚未做（对照调研报告任务卡）：补偿前后 exy 配对检验、残差诊断图、各向异性统计检验、`date/operator` 字段、锁定曝光、`grasp_success`（本课题不抓取，不做）。
 
 ## 常见问题
 

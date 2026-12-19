@@ -15,6 +15,7 @@ from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name, parse_wheel_filename
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from package import ROOT, TARGETS, digest
 
 
@@ -102,7 +103,8 @@ def test(arch):
             subprocess.run([bash,"-n",filename],cwd=base,check=True)
         if sys.platform == "win32":
             # Shared code only. Native launch is covered on the Mac by CHECK.command.
-            for program in (["launcher.py","--check"],["simulate.py"]):
+            for program in (["launcher.py","--check"],["simulate.py"],
+                            ["../tests/test_labs.py", "--defaults"], ["../tests/test_batches.py"]):
                 subprocess.run([ROOT/"runtime/python.exe","-B","-X","utf8",base/"console"/program[0],
                                 *program[1:]],cwd=folder,check=True,timeout=120)
         print("PASS",arch,"ZIP, Python, executable modes and scripts")

@@ -20,7 +20,7 @@ from pathlib import Path
 _ROOT = str(Path(__file__).resolve().parents[1])
 if _ROOT not in sys.path:
     sys.path.append(_ROOT)
-from demo_arrival import prepare_demo, wait_arrival
+from demo_arrival import prepare_demo, send_checked, wait_arrival
 
 from pymycobot import MyCobot280
 
@@ -72,8 +72,9 @@ def go_home(mc, speed=SPEED):
         send_angles 是异步的，连续检查实际角度并等待三次停稳。
     """
     log("→ 归零中（低速，手放电源旁）")
-    mc.send_angles([0, 0, 0, 0, 0, 0], speed)
-    wait_arrival(mc, [0]*6)
+    target = [0, 0, 0, 0, 0, 0]
+    initial = send_checked(mc, "软归零", target, mc.send_angles, target, speed)
+    wait_arrival(mc, target, initial=initial)
 
 
 def report_state(mc):
@@ -102,10 +103,13 @@ def main():
     log("脚本开始：机械臂复位（软归零）")
 
     mc = MyCobot280(DEVICE, BAUD)
-    prepare_demo(mc)
-    verify_communication(mc)
-    go_home(mc)
-    report_state(mc)
+    try:
+        verify_communication(mc)
+        prepare_demo(mc)
+        go_home(mc)
+        report_state(mc)
+    finally:
+        mc.close()
 
     log("复位完成。核对：物理姿态应竖直向上，坐标 Z≈420，角度接近 0。")
 

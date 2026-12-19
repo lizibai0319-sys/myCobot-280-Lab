@@ -16,7 +16,7 @@
 import os
 
 from pymycobot import MyCobot280
-from motion_checks import prepare_segments, require_position, run_segments
+from motion_checks import prepare_segments, require_position, run_segments, stop_robot
 import time
 
 DEVICE = os.environ.get("MYCOBOT_PORT", "/dev/ttyACM0")
@@ -107,13 +107,15 @@ def dance_loop(mc, seconds=DANCE_SEC, speed=FAST_SPEED):
     start = time.time()
     while time.time() - start < seconds:
         print("→ 姿态 A，蓝灯，肩部向大角度侧摆动。", flush=True)
-        mc.send_angles(POSE_A, speed)
+        if mc.send_angles(POSE_A, speed) != 1:
+            raise RuntimeError("发送姿态 A 未获确认")
         mc.set_color(0, 0, 50)          # 深蓝
         time.sleep(SWING_WAIT_SEC)
 
         require_position(mc, POSE_A)
         print("→ 姿态 B，绿灯，肩部反向摆回，腕部转动。", flush=True)
-        mc.send_angles(POSE_B, speed)
+        if mc.send_angles(POSE_B, speed) != 1:
+            raise RuntimeError("发送姿态 B 未获确认")
         mc.set_color(0, 50, 0)          # 深绿
         time.sleep(SWING_WAIT_SEC)
         require_position(mc, POSE_B)
@@ -142,7 +144,7 @@ def main():
         err = mc.get_error_information()
         print("[目标动作后] 错误码:", err, flush=True)
     except BaseException:
-        mc.stop()
+        stop_robot(mc)
         raise
     finally:
         mc.close()

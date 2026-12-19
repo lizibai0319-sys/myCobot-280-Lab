@@ -4,26 +4,37 @@ import time
 from .robot_link import check_ready, log
 
 
-def read_gripper(mc):
+def read_gripper(mc, retries=1, delay=0.12):
     """
-    读夹爪开口值（0 全开，100 全闭）；读不到返回 None。
+    读夹爪开口值（开合方向由空夹标定确定）；读不到返回 None。
+    255 等明确的未接夹爪/超范围状态直接返回 None，不无意义重试；
+    仅在通信异常/返回 -1 时按 retries 重试。
 
     参数:
-        mc —— MyCobot280
+        mc      —— MyCobot280
+        retries —— 通信异常重试次数
+        delay   —— 重试间隔秒数
     返回:
         float 或 None
     """
-    try:
-        v = mc.get_gripper_value()
-    except Exception:
-        return None
-    try:
-        v = float(v)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(v) or v < 0 or v > 100:
-        return None
-    return v
+    for attempt in range(max(1, int(retries))):
+        try:
+            v = mc.get_gripper_value()
+        except Exception:
+            v = None
+        if v is None or (type(v) is int and v == -1):
+            if attempt + 1 < retries:
+                time.sleep(delay)
+                continue
+            return None
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(v) or v < 0 or v > 100:
+            return None
+        return v
+    return None
 
 
 def gripper_set(mc, flag, speed):
@@ -46,6 +57,20 @@ def gripper_set(mc, flag, speed):
     time.sleep(1.0)
 
 
+def _read_settled_gripper(mc, retries=3):
+    samples = []
+    for _ in range(13):
+        if samples:
+            time.sleep(0.18)
+        value = read_gripper(mc, retries=retries)
+        if value is None:
+            return None
+        samples.append(value)
+        if len(samples) >= 4 and max(samples[-4:]) - min(samples[-4:]) <= 2:
+            return value
+    raise RuntimeError("夹爪读数持续变化，无法确认稳定开度，停止本批次")
+
+
 def calibrate_gripper(mc, args):
     """
     实测夹爪张开值、空夹全闭值，并自动判定“越闭合读数变大还是变小”。
@@ -62,11 +87,11 @@ def calibrate_gripper(mc, args):
         滑落时夹爪继续闭合，读数会向空夹全闭值回落。
     """
     gripper_set(mc, 0, args.grip_speed)
-    v_open = read_gripper(mc)
+    v_open = _read_settled_gripper(mc)
     if v_open is None:
         raise RuntimeError("夹爪张开读数无效，取消空夹标定")
     gripper_set(mc, 1, args.grip_speed)
-    v_close = read_gripper(mc)
+    v_close = _read_settled_gripper(mc)
     if v_close is None or abs(v_close - v_open) < 5:
         raise RuntimeError(f"夹爪标定异常，张开 {v_open}，空夹闭合 {v_close}，取消后续动作")
     gripper_set(mc, 0, args.grip_speed)
@@ -123,7 +148,17 @@ def slip_judge(g_close, g_vals, grip, slip_delta):
         drift = max(g_vals) - g_close
     return drift > float(slip_delta), drift
 
-def require_open(mc, expected):
-    value = read_gripper(mc)
-    if value is None or abs(value - expected) > 5:
-        raise RuntimeError(f"未确认张爪，读数 {value}，空夹张开值 {expected}，取消后续动作")
+def require_open(mc, expected, timeout=1.5):
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    value = None
+    while True:
+        value = read_gripper(mc, retries=2)
+        if value is not None and abs(value - expected) <= 5:
+            time.sleep(0.15)
+            second = read_gripper(mc, retries=2)
+            if second is not None and abs(second - expected) <= 5 and abs(second - value) <= 2:
+                return second
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.2)
+    raise RuntimeError(f"未确认张爪，读数 {value}，空夹张开值 {expected}，取消后续动作")

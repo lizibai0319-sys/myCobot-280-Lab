@@ -1,6 +1,10 @@
 # myCobot 280 Lab
 
-A desktop workspace for **myCobot 280 M5** robotics and computer vision experiments. Explore six-axis motion with a simulated controller, pair camera images with robot poses, solve hand–eye calibration from 21 included samples, and analyze grasping trials.
+独立操作单  ·  [08 比例尺](docs/lab-08.md)  ·  [09 偏移抓取](docs/lab-09.md)  ·  [10 增益对中](docs/lab-10.md)
+
+08、09、10 分别独立采集。采集结果只保存原始 CSV，详细操作及续跑见 [08–11 独立实验指南](docs/update-09.md)。
+
+A desktop workspace for **myCobot 280 M5** robotics and computer vision experiments. Explore six-axis motion with a simulated controller, pair camera images with robot poses, solve hand–eye calibration from 21 included samples, and record grasping trials.
 
 The console and experiment prompts are in **Simplified Chinese**. Each download includes an English guide with the matching Chinese button labels and a Chinese quick start.
 
@@ -30,7 +34,7 @@ On a Mac, check **Apple menu → About This Mac**. Choose arm64 for an Apple M-s
 
 **Experiments 08–11** share the motion controller in `lab_control/`. Keep this directory alongside the numbered folders. Use the [08–11 upgrade guide](docs/update-09.md) to update an existing v1.0.0 installation. Automatic operations verify the observation pose before opening the camera. The camera-only option in 08 and manual positioning in 11 have their own startup paths.
 
-**Experiment 09 in v1.0.1** has two diagnostic options. **只读诊断与试算** reads the controller state and checks the observation pose without moving. **只到观察位** moves only the arm, with no camera or gripper commands. **偏移抓取实验** starts a full trial after the observation pose has been verified. Its defaults are speed 10, one trial and zero offset. The [update guide](docs/update-09.md) explains how to keep calibration and trial data.
+**Experiment 09** has two diagnostic options. **只读诊断与试算** reads the controller state and checks the observation pose without moving. **只到观察位** moves only the arm, with no camera or gripper commands. **偏移抓取实验** starts a full trial after the observation pose has been verified. Its defaults are speed 10, one trial and zero offset. The [update guide](docs/update-09.md) explains how to keep calibration and trial data.
 
 A controller can acknowledge a motion command while the measured pose stays unchanged. In that case 09 requests a stop after three seconds without resending the target. A user-run test confirmed arrival at observation but later lost position feedback during a horizontal probe. A complete physical trial remains unverified. If a stop is unconfirmed, keep clear and use the physical cutoff if motion may continue.
 
@@ -48,7 +52,7 @@ A controller can acknowledge a motion command while the measured pose stays unch
 | 10 | Alignment gain | Compare convergence and trajectories across gains and motion modes. |
 | 11 | Kumquat grasping | Align, grasp and evaluate trials, with optional manual positioning. |
 
-Groups **01–06** support simulation. Group **07** includes a sample dataset. Offline analysis in **08–11** uses CSV files from your own trials.
+Groups **01–06** support simulation. Group **07** includes a sample dataset. Groups **08–11** save raw CSV files in separate run folders.
 
 ## Before using hardware
 
@@ -69,7 +73,7 @@ Use **打开任务目录** to open the selected experiment folder. Back up your 
 | Latest camera test | `05_仅相机/camera_test.jpg` |
 | Jog images and pose log | `06_相机与夹爪/images/` and `jog_capture.csv` inside it |
 | New calibration captures and solution | `07_手眼标定/capture_handeye/portable_data/` |
-| Trial CSVs and reports | `data/` and `result/` inside the corresponding 08–11 folder |
+| Raw trial CSVs | `data/runs/<run ID>/` inside the corresponding 08–11 folder |
 
 A new hand–eye solution does not overwrite the separate `calibration.json` files used by experiments 08–11. Review the result before applying it.
 
@@ -100,6 +104,6 @@ The shared Qt console, task definitions and worker live in `windows/` in the sou
 
 ## Verification scope
 
-The Windows release was extracted and tested on Windows x64 with the bundled runtime. The default 08–11 settings completed 125 simulated trials (96 scale measurements, 1 block grasp, 20 gain comparisons and 8 fruit trials). Offline 08–11 checks covered image scale, pick and place, gain comparison, manual handoff, fault handling and report generation using simulated devices. Full physical runs of 08–11 remain unverified. Other checks covered the GUI, simulated control, controller recovery, sample calibration and experiment command-line help. The two Mac archives were checked for dependency compatibility, Mach-O architectures, executable permissions and shell syntax. Their shared Python code was tested on Windows with simulated devices. **Native macOS startup, camera authorization and USB communication still need testing on both Mac architectures.**
+The Windows release was extracted and tested on Windows x64 with the bundled runtime. The default 08–11 settings completed 125 simulated trials (96 scale measurements, 1 block grasp, 20 gain comparisons and 8 fruit trials). Offline 08–11 checks covered image scale, pick and place, gain comparison, manual handoff, fault handling and CSV recovery using simulated devices. Full physical runs of 08–11 remain unverified. Other checks covered the GUI, simulated control, controller recovery, sample calibration and experiment command-line help. The two Mac archives were checked for dependency compatibility, Mach-O architectures, executable permissions and shell syntax. See the [native Intel and Apple silicon checks](https://github.com/lizibai0319-sys/myCobot-280-Lab/actions/workflows/macos-offline.yml) for first launch, simulation and CSV verification. Camera authorization and physical USB communication require local verification.
 
 [All releases](https://github.com/lizibai0319-sys/myCobot-280-Lab/releases) · [Report an issue](https://github.com/lizibai0319-sys/myCobot-280-Lab/issues)

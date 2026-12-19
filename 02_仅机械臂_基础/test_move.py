@@ -20,7 +20,7 @@ from pathlib import Path
 _ROOT = str(Path(__file__).resolve().parents[1])
 if _ROOT not in sys.path:
     sys.path.append(_ROOT)
-from demo_arrival import prepare_demo, wait_arrival
+from demo_arrival import prepare_demo, send_checked, wait_arrival
 
 from pymycobot import MyCobot280
 
@@ -91,8 +91,8 @@ def send_angles_wait(mc, angles, speed=SPEED):
         send_angles 是异步的，不会阻塞，必须核对实际角度并等待停稳，
         否则下一条指令会在运动中打断上一条（历史上这是零点漂移的诱因之一）。
     """
-    mc.send_angles(angles, speed)
-    wait_arrival(mc, angles)
+    initial = send_checked(mc, "关节运动", angles, mc.send_angles, angles, speed)
+    wait_arrival(mc, angles, initial=initial)
 
 
 def main():
@@ -101,19 +101,22 @@ def main():
     """
     log("脚本启动")
     mc = connect()
-    check_link(mc)
+    try:
+        check_link(mc)
 
-    log("→ 第 1 步：归零")
-    send_angles_wait(mc, [0, 0, 0, 0, 0, 0])
+        log("→ 第 1 步：归零")
+        send_angles_wait(mc, [0, 0, 0, 0, 0, 0])
 
-    log("→ 第 2 步：六关节同时转到 30°（关节 6 转 20°）")
-    send_angles_wait(mc, [30, 30, 30, 30, 30, 20])
+        log("→ 第 2 步：六关节同时转到 30°（关节 6 转 20°）")
+        send_angles_wait(mc, [30, 30, 30, 30, 30, 20])
 
-    log("→ 第 3 步：回零")
-    send_angles_wait(mc, [0, 0, 0, 0, 0, 0])
+        log("→ 第 3 步：回零")
+        send_angles_wait(mc, [0, 0, 0, 0, 0, 0])
 
-    log(f"错误码: {mc.get_error_information()}")
-    log("测试完成")
+        log(f"错误码: {mc.get_error_information()}")
+        log("测试完成")
+    finally:
+        mc.close()
 
 
 if __name__ == "__main__":

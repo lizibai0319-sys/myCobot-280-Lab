@@ -12,6 +12,13 @@
 ========================================================================
 """
 import os
+from pathlib import Path
+import sys
+
+_ROOT = str(Path(__file__).resolve().parents[1])
+if _ROOT not in sys.path:
+    sys.path.append(_ROOT)
+from demo_arrival import check_state, enable_serial_timeouts
 
 from pymycobot import MyCobot280
 import time
@@ -34,6 +41,7 @@ def connect(device=DEVICE, baud=BAUD):
         MyCobot280 实例
     """
     mc = MyCobot280(device, baud)
+    enable_serial_timeouts(mc)
     # 未装夹爪时实机返回 255，机械臂本身的错误码仍可能是 0。
     for _ in range(3):
         value = mc.get_gripper_value()
@@ -44,9 +52,11 @@ def connect(device=DEVICE, baud=BAUD):
     else:
         mc.close()
         raise SystemExit(f"夹爪无有效应答（{value}），已取消开合。请确认已接好自适应夹爪。")
-    mc.stop()               # 停掉上次残留动作
-    mc.set_fresh_mode(1)    # 只要最新指令
-    mc.clear_error_information()
+    try:
+        check_state(mc)
+    except BaseException:
+        mc.close()
+        raise
     return mc
 
 
@@ -65,11 +75,13 @@ def toggle_state(mc, speed=GRIPPER_SPEED):
           state = 1 闭合
     """
     print("→ 张开夹爪", flush=True)
-    mc.set_gripper_state(0, speed)
+    if mc.set_gripper_state(0, speed) != 1:
+        raise RuntimeError("张开夹爪指令未获确认")
     time.sleep(STATE_WAIT_SEC)
 
     print("→ 闭合夹爪", flush=True)
-    mc.set_gripper_state(1, speed)
+    if mc.set_gripper_state(1, speed) != 1:
+        raise RuntimeError("闭合夹爪指令未获确认")
     time.sleep(STATE_WAIT_SEC)
 
 
@@ -91,7 +103,8 @@ def sweep_value(mc, start=0, end=100, step=10, speed=20):
     """
     for value in range(start, end + 1, step):
         print(f"   夹爪值 -> {value}", flush=True)
-        mc.set_gripper_value(value, speed)
+        if mc.set_gripper_value(value, speed) != 1:
+            raise RuntimeError(f"设置夹爪值 {value} 未获确认")
         time.sleep(STEP_WAIT_SEC)
 
 

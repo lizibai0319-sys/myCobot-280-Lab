@@ -1,6 +1,4 @@
 """09 camera, detection, calibration and CSV utilities."""
-import csv
-import json
 import os
 import sys
 
@@ -76,87 +74,10 @@ def ensure_dir(path):
 # 相机与检测部分
 # --------------------------------------------------------------------------
 
-def open_camera(index=0, width=CAM_W, height=CAM_H):
-    """
-    打开相机并预热。
-
-    参数:
-        index  —— 相机编号（0 一般是第一个摄像头）
-        width  —— 期望宽度，像素
-        height —— 期望高度，像素
-    返回:
-        已打开的 cv2.VideoCapture
-    异常:
-        RuntimeError —— 打不开或出不了图
-    说明:
-        macOS 用 AVFoundation、Windows 用 DirectShow、Linux 用 V4L2，避免默认后端卡住；
-        要求 640x480（与标定用的内参分辨率一致），Mac 不强制 MJPG。
-    """
-    if sys.platform == "darwin":
-        backend = cv2.CAP_AVFOUNDATION
-    elif sys.platform.startswith("win"):
-        backend = cv2.CAP_DSHOW
-    else:
-        backend = cv2.CAP_V4L2
-
-    cap = cv2.VideoCapture(index, backend)
-    if not cap.isOpened():
-        cap.release()
-        raise RuntimeError(
-            "相机 %d 打不开：\n"
-            "  1) 换个编号试：--cam 1（设备管理器→相机 看是哪一个）\n"
-            "  2) 是否被其他程序占用（相机预览、ROS usb_cam 等）\n"
-            "  3) Mac 检查终端相机权限，WSL 检查 USB 转发与 video 组" % index
-        )
-    if sys.platform != "darwin":
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-
-    frame = None
-    for _ in range(10):
-        ok, f = cap.read()
-        if ok and f is not None:
-            frame = f
-        time.sleep(0.05)
-    if frame is None:
-        cap.release()
-        raise RuntimeError("相机 %d 已打开但读不到画面（可能被占用或驱动异常）" % index)
-
-    h, w = frame.shape[:2]
-    if (w, h) != (width, height):
-        cap.release()
-        raise RuntimeError("相机实际分辨率 %dx%d，与期望 %dx%d 不同（会影响像素与毫米的换算）"
-            % (w, h, width, height))
-    return cap
+from lab_control.vision import open_camera, grab_frame, calibration
 
 
-def grab_frame(cap, discard=2, retries=5):
-    """
-    抓一帧新画面（先丢弃 discard 帧，避免拿到运动前的旧帧）。
 
-    参数:
-        cap     —— cv2.VideoCapture
-        discard —— 先丢掉的帧数
-        retries —— 读失败时的重试次数
-    返回:
-        一帧图像（numpy 数组）
-    异常:
-        RuntimeError —— 一直读不到画面
-    """
-    for _ in range(int(discard)):
-        cap.read()          # 丢掉相机缓冲区里的旧帧
-
-    frame = None
-    for _ in range(max(int(retries), 1)):
-        ok, f = cap.read()
-        if ok and f is not None:
-            frame = f
-            break
-        time.sleep(0.05)
-    if frame is None:
-        raise RuntimeError("相机读不到画面，检查连接/是否被占用")
-    return frame
 
 
 def flush_camera(cap, seconds=0.4):
@@ -263,41 +184,7 @@ CALIB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calibrati
 
 
 def load_calibration(path=CALIB_PATH):
-    """
-    读取 calibration.json：相机内参（kalibr）+ 手眼标定 T_ee_cam（眼在手上）。
-
-    参数:
-        path —— json 路径，默认本文件夹下的 calibration.json
-    返回:
-        dict：原 json 内容，并追加方便使用的 numpy 字段：
-            camera["K"]         3x3 内参矩阵
-            camera["dist"]      5 个畸变系数 (k1,k2,p1,p2,k3)
-            handeye["T_ee_cam"] 4x4 齐次矩阵（单位 mm，p_ee = T_ee_cam @ p_cam）
-    异常:
-        FileNotFoundError —— 文件不存在（提示从 08/calibration.json 拷一份）
-        ValueError        —— 标定分辨率与当前 CAM_W×CAM_H 不一致，内参作废
-    注意:
-        只读不校验标定精度；内参只能在标定时的分辨率下使用。
-    """
-    if not os.path.exists(path):
-        raise FileNotFoundError(
-            "找不到标定文件：%s\n  把 08_抓得准_比例尺/calibration.json 拷到本文件夹" % path)
-    with open(path, "r", encoding="utf-8") as f:
-        cfg = json.load(f)
-
-    cam = cfg["camera"]
-    w, h = int(cam["width"]), int(cam["height"])
-    if (w, h) != (CAM_W, CAM_H):
-        raise ValueError(
-            "标定分辨率 %dx%d 与程序分辨率 %dx%d 不一致，内参不可用；"
-            "把相机分辨率改回 %dx%d 或重新标定" % (w, h, CAM_W, CAM_H, w, h))
-    cam["K"] = np.array(cam["K"], dtype=np.float64)
-    cam["dist"] = np.array(cam["distortion"], dtype=np.float64)
-
-    he = cfg.get("handeye") or {}
-    if "T_ee_cam_mm" in he:
-        he["T_ee_cam"] = np.array(he["T_ee_cam_mm"], dtype=np.float64)
-    return cfg
+    return calibration(path, require_handeye=True)
 
 
 def log_calibration(cfg):
@@ -325,65 +212,4 @@ def log_calibration(cfg):
 # CSV 部分
 # --------------------------------------------------------------------------
 
-def read_rows(path):
-    """
-    读 CSV（兼容 Excel 的 utf-8-sig）。
-
-    参数:
-        path —— CSV 路径
-    返回:
-        (表头列表, 行字典列表)；文件不存在时返回 ([], [])
-    """
-    if not os.path.exists(path):
-        return [], []
-    with open(path, "r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f)
-        fieldnames = list(reader.fieldnames or [])
-        rows = list(reader)
-    return fieldnames, rows
-
-
-def next_trial_id(path):
-    """
-    读已有 CSV 里最大的 trial_id，返回 +1（文件不存在时返回 1）。
-
-    参数:
-        path —— CSV 路径
-    返回:
-        下一个 trial_id（int）
-    """
-    _, rows = read_rows(path)
-    max_id = 0
-    for r in rows:
-        try:
-            max_id = max(max_id, int(float(r.get("trial_id", 0))))
-        except (TypeError, ValueError):
-            pass
-    return max_id + 1
-
-
-def append_row(path, fieldnames, row):
-    """
-    把一行数据追加到 CSV（文件不存在时先写表头；每次立即落盘）。
-
-    参数:
-        path       —— CSV 路径
-        fieldnames —— 表头列表（顺序固定）
-        row        —— 行字典，缺的列自动留空
-    异常:
-        RuntimeError —— 已有文件的表头与 fieldnames 不一致（防止把不同课题写串）
-    """
-    ensure_dir(os.path.dirname(path))
-    exists = os.path.exists(path) and os.path.getsize(path) > 0
-    if exists:
-        header, _ = read_rows(path)
-        if header and header != list(fieldnames):
-            raise RuntimeError(
-                "CSV 表头不一致，拒绝写入：%s\n  文件表头: %s\n  程序表头: %s"
-                % (path, header, list(fieldnames)))
-    with open(path, "a" if exists else "w",
-              encoding="utf-8" if exists else "utf-8-sig", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(fieldnames), extrasaction="ignore")
-        if not exists:
-            writer.writeheader()
-        writer.writerow(row)
+from lab_control.batch import read_rows

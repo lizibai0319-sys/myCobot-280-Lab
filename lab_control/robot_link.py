@@ -3,37 +3,105 @@ from contextlib import contextmanager
 import math
 from functools import wraps
 import os
+import time
+import threading
+
+_stop_lock = threading.RLock()
 
 BAUD = 115200
 DEFAULT_PORT = os.environ.get("MYCOBOT_PORT", "/dev/ttyACM0")
+
+
+def _ack_timeouts():
+    from pymycobot.common import ProtocolCode as P
+    return {
+        P.SEND_ANGLE: 0.6, P.SEND_COORD: 0.6, P.SET_GRIPPER_VALUE: 0.6,
+        P.SEND_ANGLES: 0.6,
+        P.SEND_COORDS: 0.6,
+        P.SET_GRIPPER_STATE: 0.6,
+        P.CLEAR_ERROR_INFO: 0.6,
+        P.STOP: 0.8,
+        P.PAUSE: 0.8,
+        P.RESUME: 0.8,
+        P.SET_FRESH_MODE: 0.6,
+        P.GET_ANGLES: 0.3,
+        P.GET_COORDS: 0.3,
+        P.GET_ANGLES_PLAN: 0.3,
+        P.GET_COORDS_PLAN: 0.3,
+        P.IS_POWER_ON: 0.3,
+        P.IS_PAUSED: 0.3,
+        P.IS_MOVING: 0.3,
+        P.IS_IN_POSITION: 0.3,
+        P.GET_ERROR_INFO: 0.3,
+        P.GET_FRESH_MODE: 0.3,
+        P.IS_ALL_SERVO_ENABLE: 0.3,
+        P.IS_FREE_MODE: 0.3,
+        P.GET_GRIPPER_VALUE: 0.3,
+    }
 
 
 def log(message):
     print(message, flush=True)
 
 
+def stop_robot(mc, retries=3, delay=0.15, force=False):
+    """Serialize GUI and session shutdown. Ordinary cancellation cannot interrupt STOP."""
+    with _stop_lock:
+        if not force and getattr(mc, "_stop_confirmed", False) is True:
+            return 1
+        last = ""
+        for attempt in range(max(1, retries)):
+            try:
+                ack = mc.stop()
+                if ack == 1:
+                    mc._stop_confirmed = True
+                    return 1
+                last = f"应答 {ack}"
+            except Exception as exc:
+                last = str(exc)
+            if attempt + 1 < retries:
+                threading.Event().wait(delay)
+        raise RuntimeError(f"未收到停止确认（已尝试 {retries} 次：{last}）")
+
+
+def single_exchange(mc, real_command, genre):
+    """Inside SDK lock. One frame only, no implicit replay on ambiguous acknowledgement."""
+    from pymycobot.common import ProtocolCode as P
+    if genre != P.STOP:
+        if hasattr(mc, "check_cancelled"):
+            mc.check_cancelled()
+        mc._stop_confirmed = False
+    mc._serial_port.reset_input_buffer()
+    mc._write(mc._flatten(real_command))
+    if genre != P.STOP:
+        log(f"[串口] 已写入 0x{genre:02X}，等待控制器应答")
+    data = mc._read(genre)
+    if not data or bytes(data) != bytes((0xFE, 0xFE, 3, genre, 1, 0xFA)):
+        raise RuntimeError(f"未收到成功应答，执行状态未知。回包 {data!r}")
+    return 1
+
+
 def connect_robot(port, baud):
     # The SDK uses the concrete class name for model-specific limits.
     from pymycobot import MyCobot280 as SDK
-    from pymycobot.common import ProtocolCode as P
+    from pymycobot.common import ProtocolCode as P, read as sdk_read
+
+    timeouts = _ack_timeouts()
 
     class MyCobot280(SDK):
         """Keep the SDK encoder, validation, GUI events and lock. Never replay a target."""
 
+        def _read(self, genre, *args, **kwargs):
+            # Windows default read timeout in pymycobot 4.0.8 is only 0.15s for MyCobot280.
+            # Only inject timeout when calling the real serial reader so test doubles stay unchanged.
+            if "timeout" not in kwargs and genre in timeouts and SDK._read is sdk_read:
+                kwargs["timeout"] = timeouts[genre]
+            return super()._read(genre, *args, **kwargs)
+
         def _res(self, real_command, has_reply, genre):
-            if genre not in (P.SEND_ANGLES, P.SEND_COORDS, P.SET_GRIPPER_STATE):
-                return super()._res(real_command, has_reply, genre)
-            # _mesg holds the SDK lock here. SDK._res would retry up to three times.
-            # Recheck cancellation inside the lock in case STOP overtook this request.
-            if hasattr(self, "check_cancelled"):
-                self.check_cancelled()
-            self._serial_port.reset_input_buffer()
-            self._write(self._flatten(real_command))
-            log(f"[串口] 已写入 0x{genre:02X}，等待控制器应答")
-            data = self._read(genre)
-            if not data or bytes(data) != bytes((0xFE, 0xFE, 3, genre, 1, 0xFA)):
-                raise RuntimeError(f"未收到成功应答，执行状态未知，禁止重发。回包 {data!r}")
-            return 1
+            if genre in (P.SEND_ANGLES, P.SEND_COORDS, P.SET_GRIPPER_STATE, P.STOP, P.RESUME, P.CLEAR_ERROR_INFO):
+                return single_exchange(self, real_command, genre)
+            return super()._res(real_command, has_reply, genre)
 
     return MyCobot280(port, baud)
 
@@ -44,13 +112,14 @@ def session(args):
     log(f"[串口连接] {args.port} @ {args.baud}")
     mc = connect_robot(args.port, args.baud)
     try:
+        if os.environ.get("MYCOBOT_MENU") == "1" and args.cmd != "inspect":
+            recover_stationary(mc, quiet=True)
         yield mc
     except BaseException:
         if args.cmd != "inspect":
             try:
-                if mc.stop() != 1:
-                    raise RuntimeError("未收到停止确认")
-                log("[停止] 控制器已应答，已取消后续动作")
+                stop_robot(mc)
+                log("[停止] 控制器已应答，已取消后续动作（myCobot 280 停止后可能保持暂停=1）")
             except Exception as exc:
                 log(f"[警告] 停止未确认，请立即检查现场并在必要时断电。{exc}")
         raise
@@ -66,15 +135,29 @@ def vector(values, label):
 
 
 def read_coords(mc):
-    return vector(mc.get_coords(), "实测位姿")
+    raw = mc.get_coords()
+    if raw is None or (type(raw) is int and raw == -1):
+        if motion_state(mc):
+            raise RuntimeError("位姿无应答且机械臂在运动")
+        time.sleep(.12)
+        raw = mc.get_coords()
+    return vector(raw, "实测位姿")
 
 
 def motion_state(mc):
-    power, paused = mc.is_power_on(), mc.is_paused()
-    moving, error = mc.is_moving(), mc.get_error_information()
-    if power != 1 or paused != 0 or moving not in (0, 1) or error != 0:
-        raise RuntimeError(f"上电 {power}，暂停 {paused}，运动 {moving}，错误码 {error}。请检查控制器")
-    return moving
+    """Fail immediately on real safety states; retry once on a transient comm glitch (-1/None)."""
+    for attempt in range(2):
+        power, paused = mc.is_power_on(), mc.is_paused()
+        moving, error = mc.is_moving(), mc.get_error_information()
+        # Real fault / pause / power-off states must never be retried.
+        if power == 0 or paused == 1 or (type(error) is int and error > 0):
+            raise RuntimeError(f"上电 {power}，暂停 {paused}，运动 {moving}，错误码 {error}。请检查控制器")
+        if power == 1 and paused == 0 and moving in (0, 1) and error == 0:
+            return moving
+        if attempt == 0:
+            time.sleep(0.12)
+            continue
+        raise RuntimeError(f"上电 {power}，暂停 {paused}，运动 {moving}，错误码 {error}。请检查控制器通信")
 
 
 def check_ready(mc):
@@ -127,3 +210,94 @@ def controlled(function):
             log(f"[错误] {exc}")
             return 1
     return execute
+
+
+def recover_stationary(robot, quiet=False, check_stop=lambda: None, register=lambda: None,
+                       command_lock=None, send_stop=stop_robot):
+    """只允许从静止状态恢复或清除可恢复错误码，不重发实验目标。"""
+    command_lock = command_lock or threading.RLock()
+    def sample():
+        for attempt in range(2):
+            check_stop()
+            state = (robot.is_power_on(), robot.is_moving(), robot.is_paused(),
+                     robot.get_error_information())
+            power, moving, paused, err = state
+            if type(err) is int and err not in (0, -1, 32, 33, 34):
+                raise RuntimeError(f"错误码 {err}，禁止自动清错。请检查现场和设备")
+            # Real unsafe states fail immediately without retry; let caller print specific error-code message.
+            if power == 0 or moving == 1:
+                raise RuntimeError(f"状态异常，上电、运动、暂停、错误码分别为 {state}")
+            if power == 1 and moving == 0 and paused in (0, 1) and type(err) is int and err >= 0:
+                break
+            if attempt == 0 and (power == -1 or moving == -1 or paused == -1 or err == -1):
+                time.sleep(.12)
+                continue
+            raise RuntimeError(f"状态异常，上电、运动、暂停、错误码分别为 {state}")
+        angles = robot.get_angles()
+        if not isinstance(angles, list) or len(angles) != 6 or not all(
+                isinstance(v, (int, float)) and math.isfinite(v) for v in angles):
+            raise RuntimeError("六轴角度回读失败")
+        return paused, err, angles
+
+    paused, err, baseline = sample()
+    initial_error = err
+    initial_pause = paused
+    if not paused and err == 0:
+        if not quiet:
+            print("控制器未暂停且无错误码，没有发送停止、清错或恢复指令。", flush=True)
+        return
+    register()
+    def verify():
+        cur_paused, cur_err, angles = sample()
+        if cur_paused and not initial_pause:
+            raise RuntimeError("恢复期间出现新暂停，停止操作")
+        if cur_err and cur_err != initial_error:
+            raise RuntimeError(f"恢复过程中出现新错误 {cur_err}，禁止继续")
+        if any(abs(a - b) > .5 for a, b in zip(angles, baseline)):
+            raise RuntimeError("关节角变化超过 0.5°，请检查现场")
+        return cur_paused, cur_err
+
+    if paused:
+        print("已暂停，先停止旧动作。预期六轴保持原位。", flush=True)
+        check_stop()
+        with command_lock:
+            if send_stop(robot, force=True) != 1:
+                raise RuntimeError("未收到停止确认，不发送恢复指令")
+        time.sleep(.45)
+        for _ in range(3):
+            time.sleep(.12)
+            paused, err = verify()
+    paused, err = verify()
+    if err != 0:
+        print(f"检测到错误码 {err}，正在清除错误寄存器…", flush=True)
+        check_stop()
+        robot.clear_error_information()
+        time.sleep(.15)
+        paused, err = verify()
+        if err != 0:
+            raise RuntimeError(f"错误码 {err} 未能清除，请检查现场或重启控制器")
+    paused, err = verify()
+    if err:
+        raise RuntimeError("错误未解除，禁止恢复")
+    if paused:
+        print("已确认静止，准备解除暂停。若出现意外运动请立即断电。", flush=True)
+        with command_lock:
+            check_stop()
+            robot._stop_confirmed = False
+            ack = robot.resume()
+            if ack != 1:
+                raise RuntimeError(f"恢复应答异常（{ack}），请重新诊断")
+            try:
+                robot._stop_confirmed = False
+            except Exception:
+                pass
+        for _ in range(8):
+            check_stop()
+            if robot.is_moving() != 0:
+                raise RuntimeError("恢复后无法确认静止，请检查现场")
+            time.sleep(.06)
+    for _ in range(3):
+        cur_paused, cur_err = verify()
+        if cur_paused != 0 or cur_err != 0:
+            raise RuntimeError(f"控制器仍未恢复（暂停 {cur_paused}，错误码 {cur_err}）")
+    print("复位与清错完成，连续三次确认静止、暂停 0、错误码 0。", flush=True)

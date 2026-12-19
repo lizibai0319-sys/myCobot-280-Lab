@@ -115,7 +115,8 @@ def select_port():
 
 def select_camera():
     """按当前平台后端的实际索引选择相机。"""
-    names = {str(c.index): c.name for c in camera_devices()}
+    cameras = camera_devices()
+    names = {str(c.index): c.name for c in cameras}
     return choose(names, "相机编号")
 
 
@@ -130,8 +131,8 @@ def run_task(key, args):
         if key in ("15", "16") and not (work / "images" / "coords.json").is_file():
             raise RuntimeError("还没有新采集的数据，请先选 14。用随包样本测试请选 T。")
     if group >= "08":
-        modes = {"1": "probe", "2": "measure", "3": "analyze"}
-        print("1  检测演示     2  正式采集     3  离线分析")
+        modes = {"1": "probe", "2": "measure", "3": "export"}
+        print("1  检测演示     2  独立采集     3  恢复 CSV")
         if group == "09":
             print("4  只读诊断与试算     5  只到观察位（实机会动）")
             modes.update({"4": "inspect", "5": "observe"})
@@ -147,8 +148,8 @@ def run_task(key, args):
                 return 0
             args = [modes[mode]] + (["--move"] if mode == "5" and group == "08" else [])
         if args[0] not in modes.values() and args[0] not in ("-h", "--help"):
-            raise ValueError("请选择 probe、measure、analyze 或支持的 manual 模式。")
-        if args[0] == "analyze" or "-h" in args or "--help" in args:
+            raise ValueError("请选择 probe、measure、export 或支持的 manual 模式。")
+        if args[0] == "export" or "-h" in args or "--help" in args:
             devices = ""
         elif group == "09" and args[0] in ("inspect", "observe"):
             devices = "S" if args[0] == "inspect" else "R"
@@ -163,6 +164,11 @@ def run_task(key, args):
         env["MYCOBOT_PORT"] = select_port()
     if "C" in devices:
         camera = env["MYCOBOT_CAM"] = select_camera()
+        if group >= "08":
+            cam = next((c for c in camera_devices() if str(c.index) == camera), None)
+            if cam is None:
+                raise RuntimeError("相机列表发生变化，请重新选择")
+            env["MYCOBOT_CAMERA_PATH"] = str(cam.path or cam.name)
         if group != "05":
             args = [*args, "--cam", camera]
     if "R" in devices:
@@ -174,8 +180,11 @@ def run_task(key, args):
         print(f"\n{label} 将控制真实机械臂或夹爪。请确认端口、标定、工作区及运动范围。")
         if input("输入 YES 继续，其余输入取消 > ").strip() != "YES":
             return 0
-        from task_worker import recover
-        recover(env["MYCOBOT_PORT"], automatic=True)
+        if group < "08":
+            from task_worker import recover
+            recover(env["MYCOBOT_PORT"], automatic=True)
+        else:
+            env["MYCOBOT_MENU"] = "1"
     if key == "1" and input("确认该串口连接的是 myCobot，回车读取角度，输入 Q 取消 > ").strip():
         return 0
 
@@ -205,7 +214,7 @@ def self_check():
             if group >= "08":
                 module["common"].load_calibration()
                 parser = module["build_parser"]()
-                for mode in ["probe", "measure", "analyze"] + (["manual"] if group == "11" else []):
+                for mode in ["probe", "measure", "export"] + (["manual"] if group == "11" else []):
                     parser.parse_args([mode])
         finally:
             sys.path.pop(0)

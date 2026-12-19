@@ -51,7 +51,7 @@ def test_cameras():
 
 def test_pipe():
     for chunks in ([b"q", b"\nsto", b"p\n"], [b"q\n",b""]):
-        robot = Mock()
+        robot = Mock(**{"stop.return_value": 1})
         with patch.object(os,"name","posix"), patch.object(os,"read",side_effect=chunks), \
                 patch.object(worker,"active",[robot]), patch.object(worker,"cancel",threading.Event()), \
                 patch.object(worker,"events",queue.Queue(1)),patch.object(worker,"armed",threading.Event()):

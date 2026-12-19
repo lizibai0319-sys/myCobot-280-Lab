@@ -51,8 +51,15 @@ def main():
         if gui.returncode or "PASS   拦截超范围输入" not in gui.stdout or "Traceback" in gui.stderr:
             raise RuntimeError(f"GUI test failed ({gui.returncode})\n{gui.stderr}")
         for key in range(17, 21):
-            for action in ["probe", "measure", "analyze"] + (["manual"] if key == 20 else ["inspect", "observe"] if key == 18 else []):
+            for action in ["probe", "measure", "export"] + (["manual"] if key == 20 else ["inspect", "observe"] if key == 18 else []):
                 run(f"{key} {action} --help", "usage:")
+        tests = base/"tests"
+        tests.mkdir(exist_ok=True)
+        for test in ("test_09.py","test_labs.py","test_batches.py"):
+            (tests/test).write_bytes((ROOT/"tests"/test).read_bytes())
+        for entry in (["test_labs.py","--defaults"],["test_batches.py"]):
+            subprocess.run([str(base/"runtime/python.exe"), "-B", "-X", "utf8",
+                            str(tests/entry[0]), *entry[1:]], env=env, cwd=td,check=True,timeout=150)
         print("ZIP 与异地解压测试通过。")
 
 

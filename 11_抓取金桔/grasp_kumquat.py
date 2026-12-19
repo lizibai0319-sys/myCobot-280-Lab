@@ -18,7 +18,7 @@
 
 运行:
     python3 -u grasp_kumquat.py probe                       # 只检测：对中、空夹值、像素方向
-    python3 -u grasp_kumquat.py measure                     # 正式采集，写 data/grasp_kumquat.csv
+    python3 -u grasp_kumquat.py measure                     # 正式采集，写 data/runs/批次编号/raw.csv
     python3 -u grasp_kumquat.py measure --trials 8          # 只做 8 次抓取
     python3 -u grasp_kumquat.py measure --offsets 0,3,5 --trials 10   # 可选：偏移对比
     python3 -u grasp_kumquat.py manual                      # 手动点动定位，按 x 自动抓取（保持 5 秒）
@@ -42,7 +42,7 @@
     若 --grasp-z 设得过低会顶桌/压坏金桔，先手动确认高度再改。
 
 输出:
-    data/grasp_kumquat.csv           原始数据（公共 8 列 + 扩展列）
+    data/runs/批次编号/raw.csv           原始数据（公共 8 列 + 扩展列）
     result/grasp_kumquat_summary.csv 成功率统计
     result/grasp_kumquat_report.txt  分析报告文本
 ========================================================================
@@ -58,6 +58,7 @@ import numpy as np
 import cv2
 
 import common
+from lab_control import vision, batch
 from lab_control import grasp
 from lab_control.gripper import read_gripper, calibrate_gripper, gripper_set
 from lab_control import motion, robot_link
@@ -90,7 +91,6 @@ DEFAULT_ALIGN_ITERS = 15    # 对中最多迭代次数
 DEFAULT_GRIP_SPEED = 35     # 夹爪开合速度 1~100
 DEFAULT_CONTACT_MARGIN = 5  # 夹住时夹爪读数离“空夹全闭值”至少差这么多
 DEFAULT_SLIP_DELTA = 10     # 保持期间夹爪读数往“全闭”方向变这么多算滑落
-ALIGN_POS_TOL = 1.5         # 对中阶段单次移动的到位容差（mm），比普通的 5mm 严
 CAP_FLUSH_SEC = 0.5
 
 # ---------------- 手动点动（manual 子命令，键位同 06 jog_capture） ----------------
@@ -202,7 +202,7 @@ def confirm(prompt):
         True 继续 / False 跳过
     """
     if not sys.stdin.isatty():
-        return True
+        raise RuntimeError("需使用交互终端或控制台确认")
     try:
         answer = input(prompt).strip().lower()
     except (EOFError, KeyboardInterrupt):
@@ -301,15 +301,14 @@ class MeasureView:
         说明:
             先打印一次 prompt，再边刷新画面边等确认。按键只对当前有焦点的窗口生效：
             画面窗口里按 回车/空格 开始、q 跳过；终端里按 回车 开始、输入 q 回车 跳过。
-            非交互终端直接通过；Ctrl+C 照常抛给外层停止机械臂。
+            非交互终端拒绝自动确认；Ctrl+C 照常抛给外层停止机械臂。
         """
         self.last_key = ""
         if not self.enabled:
             self.last_key = "enter"
             return confirm(prompt)
         if not sys.stdin.isatty():
-            self.last_key = "enter"
-            return True
+            raise RuntimeError("需使用交互终端或控制台确认")
         common.log(prompt)
         while True:
             if not self.enabled:
@@ -331,8 +330,13 @@ class MeasureView:
                 if accept_x and c == "x":
                     self.last_key = "x"
                     return True
-                self.last_key = "q" if c == "q" else "enter"
-                return c != "q"
+                if c == "q":
+                    self.last_key = "q"
+                    return False
+                if ch in ("\r", "\n", " ") or c == "":
+                    self.last_key = "enter"
+                    return True
+            time.sleep(0.02)
 
     def preview(self, cap, status=""):
         """
@@ -602,219 +606,25 @@ def manual_jog_until_x(mc, cap, win, args, jogger):
 
 
 def capture_kumquat(cap, settle=0.12, tries=5, stable_px=3.0):
-    """
-    抓一帧新鲜稳定的画面并检测金桔。
-
-    参数:
-        cap       —— 已打开的相机
-        settle    —— 两次取图间隔（秒）
-        tries     —— 最多尝试次数
-        stable_px —— 连续两帧中心差 ≤ 该值（像素）才认为稳定
-    返回:
-        (frame, det)；det 为 None 表示没检测到
-    """
-    common.flush_camera(cap, CAP_FLUSH_SEC)
-    frame = None
-    det = None
-    prev = None
-    have_prev = False
-    for _ in range(max(1, int(tries))):
-        time.sleep(settle)
-        frame = common.grab_frame(cap, discard=0)
-        det = common.detect_kumquat(frame)
-        if have_prev:
-            if prev is None and det is None:
-                break
-            if prev is not None and det is not None:
-                if (abs(det["u"] - prev["u"]) <= stable_px
-                        and abs(det["v"] - prev["v"]) <= stable_px):
-                    break
-        prev = det
-        have_prev = True
-    return frame, det
+    return vision.stable_capture(cap, common, common.detect_kumquat, time,
+                                 CAP_FLUSH_SEC, settle, tries, stable_px)
 
 
 # 夹爪与几何
 # --------------------------------------------------------------------------
 
-def rpy_matrix(rx, ry, rz):
-    """
-    欧拉角（度，Rz·Ry·Rx 顺序）转 3x3 旋转矩阵，与 myCobot 坐标姿态约定一致。
-
-    参数:
-        rx, ry, rz —— 姿态角（度）
-    返回:
-        3x3 numpy 矩阵
-    """
-    a, b, c = math.radians(rx), math.radians(ry), math.radians(rz)
-    ca, sa = math.cos(a), math.sin(a)
-    cb, sb = math.cos(b), math.sin(b)
-    cc, sc = math.cos(c), math.sin(c)
-    rx_m = np.array([[1, 0, 0], [0, ca, -sa], [0, sa, ca]], dtype=float)
-    ry_m = np.array([[cb, 0, sb], [0, 1, 0], [-sb, 0, cb]], dtype=float)
-    rz_m = np.array([[cc, -sc, 0], [sc, cc, 0], [0, 0, 1]], dtype=float)
-    return rz_m @ ry_m @ rx_m
+from lab_control.vision import rpy_matrix, tcp_offset_xy
 
 
-def tcp_offset_xy(cfg, args):
-    """
-    相机在末端坐标系里的平移，换算到基座 XY：相机对着物体时，夹爪中心要补多少。
 
-    参数:
-        cfg  —— load_calibration() 结果
-        args —— 命令行参数（rx/ry/rz）
-    返回:
-        (dx_mm, dy_mm)
-    说明:
-        T_ee_cam 的平移 t 是相机原点在末端坐标系里的位置（mm）；
-        p_ee = T_ee_cam @ p_cam。相机在物体正上方时，物体 XY = 末端 XY + R @ t，
-        所以要让夹爪（末端原点）对到物体，末端要走到 +R@t 的位置。
-    """
-    he = cfg.get("handeye") or {}
-    T = he.get("T_ee_cam")
-    if T is None:
-        return 0.0, 0.0
-    t = [float(T[0][3]), float(T[1][3]), float(T[2][3])]
-    R = rpy_matrix(args.rx, args.ry, args.rz)
-    v = R @ np.array(t, dtype=float)
-    return float(v[0]), float(v[1])
 
 
 def calibrate_view(mc, cap, args, cfg, win=None):
-    """
-    在观察位粗测：像素↔毫米比例，以及 X/Y 移动对应图像方向的正负号。
-
-    参数:
-        mc   —— MyCobot280
-        cap  —— 相机
-        args —— 命令行参数
-        cfg  —— 标定数据（取主点）
-        win  —— MeasureView 或 None（有则同步刷新预览窗口）
-    说明:
-        图像坐标：u 横向/列索引（向右为正），v 纵向/行索引（向下为正）；
-        相机光学系：Xc 沿 u 向右、Yc 沿 v 向下、Zc 沿光轴向前。
-        本机默认姿态 rx/ry/rz=180/0/45 下光轴朝下，基座 +X ↔ 图像 v、+Y ↔ 图像 u；
-        因此 kx 是“基座 X 方向 mm/px”（由图像 v 的变化 dv 测得），
-        ky 是“基座 Y 方向 mm/px”（由图像 u 的变化 du 测得）；
-        sx/sy 是这两个基座方向的正负号（±1），不是图像 x/y 的符号。
-    返回:
-        dict: kx, ky (mm/px), sx, sy (±1，基座正方向移动时对应像素往正方向走), u0, v0
-    异常:
-        RuntimeError —— 观察位看不到金桔 / 像素变化太小
-    """
-    base = observation_pose(args)
-    c0 = motion.verify_observation(mc, base)
-    frame0, det0 = capture_kumquat(cap)
-    if win is not None:
-        win.show(frame0, det0, "calib: base")
-    if det0 is None:
-        raise RuntimeError("观察位看不到金桔：把金桔放到基准位附近画面中央，检查光照/--base-x/--base-y")
-    u0, v0 = det0["u"], det0["v"]
-    common.log("[粗测] 观察位看到金桔 u=%.1f v=%.1f area=%.0f" % (u0, v0, det0["area"]))
-
-    probe = float(args.probe_mm)
-    # +X
-    tgt = pose_at(c0[0] + probe, c0[1], c0[2], args)
-    actual_x = move_to(mc, tgt, args, "粗测+X", mode=1, pos_tol=2.5, horizontal=True)
-    frame_x, detx = capture_kumquat(cap)
-    move_to(mc, pose_at(c0[0], c0[1], c0[2], args), args, "回位", mode=1, pos_tol=2.5, horizontal=True)
-    if win is not None:
-        win.show(frame_x, detx, "calib: +X %.1fmm" % probe)
-    if detx is None:
-        raise RuntimeError("+X 走 %.1f mm 后看不到金桔（太靠边或移动方向异常）；先把金桔放画面中央" % probe)
-    dv = detx["v"] - v0
-    if abs(dv) < 3.0:
-        raise RuntimeError("+X 走 %.1f mm 后图像 v 只变了 %.1f px，检查相机/金桔" % (probe, dv))
-    dx_actual = actual_x[0] - c0[0]
-    if dx_actual < 0.5 * probe:
-        raise RuntimeError("X 粗测实际位移不足，取消后续动作")
-    kx = dx_actual / abs(dv)
-    sx = 1.0 if dv > 0 else -1.0
-
-    # +Y
-    tgt = pose_at(c0[0], c0[1] + probe, c0[2], args)
-    actual_y = move_to(mc, tgt, args, "粗测+Y", mode=1, pos_tol=2.5, horizontal=True)
-    frame_y, dety = capture_kumquat(cap)
-    move_to(mc, pose_at(c0[0], c0[1], c0[2], args), args, "回位", mode=1, pos_tol=2.5, horizontal=True)
-    if win is not None:
-        win.show(frame_y, dety, "calib: +Y %.1fmm" % probe)
-    if dety is None:
-        raise RuntimeError("+Y 走 %.1f mm 后看不到金桔；先把金桔放画面中央" % probe)
-    du = dety["u"] - u0
-    if abs(du) < 3.0:
-        raise RuntimeError("+Y 走 %.1f mm 后图像 u 只变了 %.1f px，检查相机/金桔" % (probe, du))
-    dy_actual = actual_y[1] - c0[1]
-    if dy_actual < 0.5 * probe:
-        raise RuntimeError("Y 粗测实际位移不足，取消后续动作")
-    ky = dy_actual / abs(du)
-    sy = 1.0 if du > 0 else -1.0
-
-    common.log("[粗测] kx=%.3f mm/px (基座X方向，由图像v测得；X+ -> v%s)  "
-               "ky=%.3f mm/px (基座Y方向，由图像u测得；Y+ -> u%s)"
-               % (kx, "+" if sx > 0 else "-", ky, "+" if sy > 0 else "-"))
-    ratio = max(kx, ky) / max(min(kx, ky), 1e-6)
-    if ratio > 1.5:
-        common.log("[警告] kx 与 ky 相差 %.2f 倍（正常应接近相等）；步长请加大：--probe-mm 20"
-                   % ratio)
-    return {"kx": kx, "ky": ky, "sx": sx, "sy": sy, "u0": u0, "v0": v0}
+    return vision.calibrate_view(mc, cap, args, win, capture_kumquat)
 
 
 def align_over_object(mc, cap, args, scale, cfg, label="对中", win=None):
-    """
-    在观察高度移动 XY，让金桔中心落到主点（光轴正下方）。
-
-    参数:
-        mc    —— MyCobot280
-        cap   —— 相机
-        args  —— 命令行参数（align_tol/max_step/align_iters/align_gain）
-        scale —— calibrate_view() 返回值（像素↔毫米、方向符号）
-        cfg   —— 标定数据（主点 cx/cy）
-        label —— 日志前缀
-        win   —— MeasureView 或 None（有则同步刷新预览窗口）
-    返回:
-        dict: ok, u, v, u_err, v_err, pose（对齐后的末端坐标）, iter；失败返回 None
-    说明:
-        对中移动用较严的到位容差（1.5mm），避免“机械臂没走但被判到位”导致原地打转；
-        若某步移动后没完全到位但位置已更新，则用读回的实际坐标继续下一步。
-        图像坐标 u 横向/列、v 纵向/行；du=u-cx 是横向误差，dv=v-cy 是纵向误差；
-        本机安装下基座 X ↔ 图像 v、基座 Y ↔ 图像 u，所以 dx 用 dv 算、dy 用 du 算。
-    """
-    cam = cfg["camera"]
-    tu, tv = float(cam["cx"]), float(cam["cy"])
-    tol = float(args.align_tol)
-    pose = robot_link.read_coords(mc)
-    last = None
-    for it in range(1, int(args.align_iters) + 1):
-        frame, det = capture_kumquat(cap)
-        if win is not None:
-            if det is None:
-                win.show(frame, None, "align: no kumquat")
-            else:
-                win.show(frame, det, "align err u=%+.1f v=%+.1f px"
-                         % (det["u"] - tu, det["v"] - tv))
-        if det is None:
-            common.log("[%s] 第 %d 次：看不到金桔" % (label, it))
-            return None
-        du = det["u"] - tu
-        dv = det["v"] - tv
-        last = (det["u"], det["v"], du, dv)
-        if abs(du) <= tol and abs(dv) <= tol:
-            common.log("[%s] 对准：u=%.1f v=%.1f，误差 (%.2f, %.2f) px，用了 %d 次"
-                       % (label, det["u"], det["v"], du, dv, it))
-            return {"ok": True, "u": det["u"], "v": det["v"],
-                    "u_err": du, "v_err": dv, "pose": pose, "iter": it}
-        # 负反馈：图像偏大就把相机往对应方向挪
-        dx = -dv * scale["kx"] * scale["sx"] * float(args.align_gain)
-        dy = -du * scale["ky"] * scale["sy"] * float(args.align_gain)
-        lim = float(args.max_step)
-        dx = max(-lim, min(lim, dx))
-        dy = max(-lim, min(lim, dy))
-        tgt = pose_at(pose[0] + dx, pose[1] + dy, args.obs_z, args)
-        if it == int(args.align_iters):
-            break
-        pose = move_to(mc, tgt, args, label, mode=1, pos_tol=ALIGN_POS_TOL, horizontal=True)
-    common.log("[%s] 未收敛：最后误差 (%s)" % (label, last))
-    return None
+    return vision.align_over_object(mc, cap, args, scale, cfg, label, win, capture_kumquat)
 
 
 # --------------------------------------------------------------------------
@@ -853,7 +663,7 @@ def wait_object_placed(cap, win, label="probe"):
             key = win.last_key
         else:
             if not sys.stdin.isatty():
-                ok, key = True, "enter"
+                raise RuntimeError("需使用交互终端或控制台确认")
             else:
                 try:
                     ans = input(prompt).strip().lower()
@@ -879,6 +689,33 @@ def wait_object_placed(cap, win, label="probe"):
 # 子命令
 # --------------------------------------------------------------------------
 
+def validate(args):
+    if not all(math.isfinite(v) for v in vars(args).values() if isinstance(v, float)):
+        raise ValueError("参数必须是有限数值")
+    if not 1 <= args.speed <= 100 or not 0 <= args.settle < args.move_timeout:
+        raise ValueError("速度或等待参数无效")
+    if not 1 <= args.grip_speed <= 100:
+        raise ValueError("夹爪速度必须在 1~100 之间")
+    if not 60.0 <= args.obs_z <= 215.0:
+        raise ValueError("--obs-z=%.1f 不合理（应在 60~215 之间）" % args.obs_z)
+    if min(args.probe_mm, args.align_tol, args.align_gain, args.max_step, args.align_iters) <= 0:
+        raise ValueError("对中与粗测参数必须大于 0")
+    if args.cmd in ("manual", "measure"):
+        if args.grasp_z + args.lift_mm > args.obs_z:
+            raise ValueError("抬升终点超过观察高度，请检查抓取高度和抬升距离")
+        if not 40.0 <= args.grasp_z <= 180.0:
+            raise ValueError("--grasp-z=%.1f 不合理（应在 40~180 之间，通常约 111.7）" % args.grasp_z)
+        if args.obs_z <= args.grasp_z + 30.0:
+            raise ValueError("--obs-z=%.1f 不合理：应比抓取高度高至少 30mm 且不超过 215" % args.obs_z)
+        if args.contact_margin <= 0 or args.lift_mm <= 0 or min(args.hold_time, args.close_wait, args.release_wait,
+                                    args.contact_margin, args.slip_delta) < 0:
+            raise ValueError("抓取试验参数无效")
+    if args.cmd == "manual" and not 0.1 <= args.jog_step <= 10.0:
+        raise ValueError("--jog-step 应在 0.1~10.0 度之间")
+    if args.cmd == "measure" and args.trials < 1:
+        raise ValueError("--trials 至少为 1")
+
+
 @robot_link.controlled
 def cmd_probe(args, mc):
     """
@@ -891,12 +728,13 @@ def cmd_probe(args, mc):
         退出码（0 正常）
     """
     try:
+        validate(args)
         cfg = common.load_calibration()
         common.log_calibration(cfg)
     except (FileNotFoundError, ValueError) as exc:
         common.log("[错误] %s" % exc)
         return 1
-    if read_gripper(mc) is None:
+    if read_gripper(mc, retries=3) is None:
         raise RuntimeError("夹爪读数无效，已取消")
     robot_link.prepare_robot(mc)
     move_to(mc, observation_pose(args), args, "观察位", mode=0, observation=True)
@@ -951,12 +789,12 @@ def handeye_t(cfg):
     参数:
         cfg —— load_calibration() 结果
     返回:
-        3 元素 numpy 数组；无标定时返回零向量
+        3 元素 numpy 数组；无标定时停止
     """
     he = cfg.get("handeye") or {}
     T = he.get("T_ee_cam")
     if T is None:
-        return np.zeros(3, dtype=float)
+        raise ValueError("缺少手眼标定，禁止抓取")
     return np.array([float(T[0][3]), float(T[1][3]), float(T[2][3])], dtype=float)
 
 
@@ -1006,16 +844,11 @@ def cmd_manual(args, mc):
         退出码（0 正常）
     """
     try:
+        validate(args)
         cfg = common.load_calibration()
         common.log_calibration(cfg)
     except (FileNotFoundError, ValueError) as exc:
         common.log("[错误] %s" % exc)
-        return 1
-    if args.grasp_z < 40.0 or args.grasp_z > 180.0:
-        common.log("[错误] --grasp-z=%.1f 不合理（应在 40~180 之间，通常约 111.7）" % args.grasp_z)
-        return 1
-    if args.obs_z <= args.grasp_z + 30.0 or args.obs_z > 215.0:
-        common.log("[错误] --obs-z=%.1f 不合理：应比抓取高度高至少 30mm 且不超过 215" % args.obs_z)
         return 1
 
     args.bias_axis = "x"        # manual 只做 0 偏移正抓；run_one_trial 需要写这一列
@@ -1029,7 +862,7 @@ def cmd_manual(args, mc):
     common.log("=" * 62)
 
     robot_link.check_ready(mc)
-    if read_gripper(mc) is None:
+    if read_gripper(mc, retries=3) is None:
         raise RuntimeError("夹爪读数无效")
     mc.set_fresh_mode(1)
     if mc.get_fresh_mode() != 1:
@@ -1048,61 +881,59 @@ def cmd_manual(args, mc):
         common.log("[安全] 清空夹爪并张开；机械臂将随按键动作，手放电源旁，Ctrl+C 随时停止")
         gripper_set(mc, 0, args.grip_speed)
 
-        # 按 x 后若回正失败、或回正后金桔不在画面里，会重新回到手动模式让操作者继续调
-        while True:
-            angles = read_angles(mc)
-            if angles is None:
-                common.log("[错误] 读取关节角失败，检查串口/电源")
-                return 1
-            jogger = ManualJogger(mc, angles, args.jog_step, args.speed)
-            if not manual_jog_until_x(mc, cap, win, args, jogger):
-                return 1
-            # 先把最后一次目标角发下去，等机械臂停稳（边等边刷新窗口）
-            jogger.flush(force=True)
-            actual = wait_still_ui(mc, cap, win, timeout=8.0, status="manual released  settling...")
-            if max(abs(a-b) for a,b in zip(actual, jogger.target)) > 1.0:
-                raise RuntimeError("未确认点动到位，禁止自动抓取")
-            robot_link.prepare_robot(mc)
-            try:
-                cur = robot_link.read_coords(mc)
-            except Exception as exc:
-                common.log("[错误] 读取当前位姿失败：%s" % exc)
-                return 1
-            common.log("[解除手动] 当前位姿 x=%.1f y=%.1f z=%.1f rpy=(%.1f, %.1f, %.1f)"
-                       % (cur[0], cur[1], cur[2], cur[3], cur[4], cur[5]))
-            # 直线回正到竖直朝下并抬到观察高度：保持相机 XY 不变（相机偏离法兰轴约 45 mm，
-            # 若只保留法兰 XY，转姿态时相机会绕法兰轴摆动，容易把金桔甩出视野）
-            cam_x, cam_y = camera_xy(cfg, cur)
-            tx, ty = flange_xy_for_camera(cfg, cam_x, cam_y, args.rx, args.ry, args.rz)
-            common.log("[回正] 相机 XY 保持 (%.1f, %.1f)：末端由 (%.1f, %.1f) 调到 (%.1f, %.1f)"
-                       % (cam_x, cam_y, cur[0], cur[1], tx, ty))
-            target_up = pose_at(tx, ty, args.obs_z, args)
-            move_to(mc, target_up, args, "回正抬升", mode=1)
-            args.base_x = float(target_up[0])
-            args.base_y = float(target_up[1])
-            frame, det = capture_kumquat(cap)
-            if det is None:
-                raise RuntimeError("回正后未检测到金桔，取消抓取")
-            common.log("[手动] 回正后看到金桔 u=%.1f v=%.1f，开始自动抓取"
-                       % (det["u"], det["v"]))
-            break
+        # 按 x 后停稳、回正抬升并复检金桔；未确认到位或未看到金桔时安全终止。
+        angles = read_angles(mc)
+        if angles is None:
+            common.log("[错误] 读取关节角失败，检查串口/电源")
+            return 1
+        jogger = ManualJogger(mc, angles, args.jog_step, args.speed)
+        if not manual_jog_until_x(mc, cap, win, args, jogger):
+            return 1
+        # 先把最后一次目标角发下去，等机械臂停稳（边等边刷新窗口）
+        jogger.flush(force=True)
+        actual = wait_still_ui(mc, cap, win, timeout=8.0, status="manual released  settling...")
+        if max(abs(a-b) for a,b in zip(actual, jogger.target)) > 3.0:
+            raise RuntimeError("未确认点动到位，禁止自动抓取")
+        robot_link.prepare_robot(mc)
+        try:
+            cur = robot_link.read_coords(mc)
+        except Exception as exc:
+            common.log("[错误] 读取当前位姿失败：%s" % exc)
+            return 1
+        common.log("[解除手动] 当前位姿 x=%.1f y=%.1f z=%.1f rpy=(%.1f, %.1f, %.1f)"
+                   % (cur[0], cur[1], cur[2], cur[3], cur[4], cur[5]))
+        # 关节模式回正到竖直朝下并抬到观察高度（避免姿态大变叠加直线运动触发错误码 33），
+        # 同时用 T_ee_cam 反算末端 XY 以保持相机 XY 不变。
+        cam_x, cam_y = camera_xy(cfg, cur)
+        tx, ty = flange_xy_for_camera(cfg, cam_x, cam_y, args.rx, args.ry, args.rz)
+        common.log("[回正] 相机 XY 保持 (%.1f, %.1f)：末端由 (%.1f, %.1f) 调到 (%.1f, %.1f)"
+                   % (cam_x, cam_y, cur[0], cur[1], tx, ty))
+        target_up = pose_at(tx, ty, args.obs_z, args)
+        move_to(mc, target_up, args, "回正抬升", mode=0)
+        args.base_x = float(target_up[0])
+        args.base_y = float(target_up[1])
+        frame, det = capture_kumquat(cap)
+        if det is None:
+            raise RuntimeError("回正后未检测到金桔，取消抓取")
+        common.log("[手动] 回正后看到金桔 u=%.1f v=%.1f，开始自动抓取"
+                   % (det["u"], det["v"]))
 
         # 自动抓取（复用 measure 的同一套流程）
         grip = calibrate_gripper(mc, args)
         scale = calibrate_view(mc, cap, args, cfg, win=win)
         off_x, off_y = tcp_offset_xy(cfg, args)
         common.log("[偏置] 相机→夹爪中心补偿：(%+.1f, %+.1f) mm" % (off_x, off_y))
-        trial_id = common.next_trial_id(args.csv)
+        trial_id = args.run.begin("manual")
         row = run_one_trial(mc, cap, args, scale, cfg, grip,
                             DEFAULT_OBJECT, 0.0, trial_id, win=win)
-        common.append_row(args.csv, FIELDS, row)
+        args.run.commit(row)
         common.log("[%3d] %s 偏移 0.0mm  #%d  %s%s  %s"
                    % (trial_id, DEFAULT_OBJECT, trial_id,
                       "OK " if int(row["success"]) == 1 else "FAIL",
                       " [%s]" % row.get("failure_mode", "") if int(row["success"]) != 1 else "",
                       row.get("notes", "")))
         common.log("本次已记录 1 次，数据：%s" % args.csv)
-        common.log("下一步：python3 -u grasp_kumquat.py analyze --csv %s" % args.csv)
+
         return 0
     except KeyboardInterrupt:
         common.log("\n[中断] 已停止")
@@ -1129,6 +960,7 @@ def cmd_measure(args, mc):
         退出码（0 正常）
     """
     try:
+        validate(args)
         cfg = common.load_calibration()
         common.log_calibration(cfg)
     except (FileNotFoundError, ValueError) as exc:
@@ -1137,17 +969,13 @@ def cmd_measure(args, mc):
     try:
         offsets = parse_float_list(args.offsets)
         objects = parse_str_list(args.objects)
+        if not all(math.isfinite(v) for v in offsets):
+            raise ValueError("偏移必须是有限数值")
     except ValueError as exc:
         common.log("[错误] 参数解析失败：%s" % exc)
         return 1
     if args.bias_axis not in ("x", "y"):
         common.log("[错误] --bias-axis 只能是 x 或 y")
-        return 1
-    if args.grasp_z < 40.0 or args.grasp_z > 180.0:
-        common.log("[错误] --grasp-z=%.1f 不合理（应在 40~180 之间，通常约 111.7）" % args.grasp_z)
-        return 1
-    if args.obs_z <= args.grasp_z + 30.0 or args.obs_z > 215.0:
-        common.log("[错误] --obs-z=%.1f 不合理：应比抓取高度高至少 30mm 且不超过 215" % args.obs_z)
         return 1
 
     total = len(objects) * len(offsets) * int(args.trials)
@@ -1162,7 +990,7 @@ def cmd_measure(args, mc):
                % (total, "（--stop-on-success：成功一次即停）" if args.stop_on_success else "", args.csv))
     common.log("=" * 62)
 
-    if read_gripper(mc) is None:
+    if read_gripper(mc, retries=3) is None:
         raise RuntimeError("夹爪读数无效，已取消")
     robot_link.prepare_robot(mc)
     move_to(mc, observation_pose(args), args, "观察位", mode=0, observation=True)
@@ -1199,10 +1027,11 @@ def cmd_measure(args, mc):
                 common.log("[初始对中] 已居中：u=%.1f v=%.1f，误差 (%.2f, %.2f) px"
                            % (ali0["u"], ali0["v"], ali0["u_err"], ali0["v_err"]))
 
-        trial_id = common.next_trial_id(args.csv)
         reached = False
         skip_confirm = 2 if auto_start else 0   # 按 x 已确认开始：跳过首轮物体/偏移两次回车
         for oi, obj in enumerate(objects):
+            if not args.run.pending(obj):
+                continue
             if reached:
                 break
             if skip_confirm > 0:
@@ -1217,6 +1046,8 @@ def cmd_measure(args, mc):
                     continue
                 common.log("[开始] 物体 %s" % obj)
             for off in offsets:
+                if not args.run.pending(obj, off):
+                    continue
                 if reached:
                     break
                 if skip_confirm > 0:
@@ -1231,23 +1062,26 @@ def cmd_measure(args, mc):
                         continue
                     common.log("[开始] 偏移 %.1f mm" % off)
                 for k in range(int(args.trials)):
+                    if not args.run.pending(obj, off, k):
+                        continue
+                    trial_id = args.run.begin(obj, off, k)
                     row = run_one_trial(mc, cap, args, scale, cfg, grip,
                                         obj, off, trial_id, win=win)
-                    common.append_row(args.csv, FIELDS, row)
+                    args.run.commit(row)
                     done += 1
                     common.log("[%3d/%3d] %s 偏移 %.1fmm  #%d  %s%s  %s"
                                % (done, total, obj, off, trial_id,
                                   "OK " if int(row["success"]) == 1 else "FAIL",
                                   " [%s]" % row.get("failure_mode", "") if int(row["success"]) != 1 else "",
                                   row.get("notes", "")))
-                    trial_id += 1
                     if args.stop_on_success and int(row["success"]) == 1:
                         common.log("[完成] 已成功抓取一次（--stop-on-success），提前结束")
+                        args.run.early = True
                         reached = True
                         break
         common.log("=" * 62)
-        common.log("结束：本次记录 %d 次，数据已保存：%s" % (done, args.csv))
-        common.log("下一步：python3 -u grasp_kumquat.py analyze --csv %s" % args.csv)
+        common.log("结束：本次记录 %d 次，目标路径 %s" % (done, args.csv))
+
         return 0
     except KeyboardInterrupt:
         common.log("\n[中断] 已停止，已完成 %d 次并写入：%s" % (done, args.csv))
@@ -1316,7 +1150,7 @@ def load_rows(csv_path):
         except (TypeError, ValueError):
             continue
         out.append({
-            "obj": (r.get("object_type") or "未知").strip() or "未知",
+            "obj": batch.condition_label(r),
             "bias": bias,
             "success": is_truthy(r.get("success", "0")),
             "damage": is_truthy(r.get("damage", "0")),
@@ -1403,6 +1237,7 @@ def cmd_analyze(args):
     text = "\n".join(lines)
     common.log(text)
 
+    RESULT_DIR = args.result_dir
     common.ensure_dir(RESULT_DIR)
     common.ensure_dir(os.path.dirname(args.csv))
     out_txt = os.path.join(RESULT_DIR, "grasp_kumquat_report.txt")
@@ -1515,7 +1350,7 @@ def build_parser():
     p_measure.add_argument("--trials", type=int, default=DEFAULT_TRIALS,
                            help="每档次数，默认 %d（主线 ≥8）" % DEFAULT_TRIALS)
     p_measure.add_argument("--csv", default=DEFAULT_CSV,
-                           help="数据文件路径，默认 data/grasp_kumquat.csv")
+                           help="批次默认独立存储，可指定 CSV 文件")
     p_measure.add_argument("--stop-on-success", action="store_true",
                            help="成功抓取一次就结束（--trials 作为最多尝试次数）")
     p_measure.add_argument("--grasp-z", type=float, default=DEFAULT_GRASP_Z,
@@ -1563,12 +1398,13 @@ def build_parser():
     p_manual.add_argument("--slip-delta", type=float, default=DEFAULT_SLIP_DELTA,
                           help="保持期间读数往全闭方向变多少算滑落，默认 %.0f" % DEFAULT_SLIP_DELTA)
     p_manual.add_argument("--csv", default=DEFAULT_CSV,
-                          help="数据文件路径，默认 data/grasp_kumquat.csv")
+                          help="批次默认独立存储，可指定 CSV 文件")
 
     p_analyze = sub.add_parser("analyze", help="统计抓取成功率和失败类型")
     p_analyze.add_argument("--csv", default=DEFAULT_CSV,
-                           help="数据文件路径，默认 data/grasp_kumquat.csv")
+                           help="批次默认独立存储，可指定 CSV 文件")
 
+    batch.options(sub)
     return parser
 
 
@@ -1586,11 +1422,11 @@ def main():
     if args.cmd == "probe":
         return cmd_probe(args)
     if args.cmd == "manual":
-        return cmd_manual(args)
+        return batch.execute(globals(), "11", args, cmd_manual)
     if args.cmd == "measure":
-        return cmd_measure(args)
-    if args.cmd == "analyze":
-        return cmd_analyze(args)
+        return batch.execute(globals(), "11", args, cmd_measure)
+    if args.cmd in ("export", "analyze"):
+        return batch.execute(globals(), "11", args)
     parser.print_help()
     return 2
 

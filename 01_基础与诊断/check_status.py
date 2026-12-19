@@ -77,18 +77,28 @@ def check_protocol_layer(device=DEVICE, baud=BAUD):
 
     try:
         angles = mc.get_angles()
+        print(f"[协议层] get_angles 返回: {angles}", flush=True)
+        if not (isinstance(angles, list) and len(angles) == 6
+                and all(isinstance(v, (int, float)) for v in angles)):
+            print("  → Atom 无应答，逐条排查：", flush=True)
+            print("     1) 底座屏幕是否停在 Atom:ok", flush=True)
+            print("     2) 原配电源适配器是否接上（只插 USB 不够）", flush=True)
+            print("     3) USB 线是否为数据线、是否插在底座 Type-C 口", flush=True)
+            return None
+        try:
+            print(
+                f"[状态] 上电 {mc.is_power_on()}  暂停 {mc.is_paused()}  "
+                f"运动 {mc.is_moving()}  错误码 {mc.get_error_information()}  "
+                f"刷新模式 {mc.get_fresh_mode()}  六轴使能 {mc.is_all_servo_enable()}  "
+                f"拖动 {mc.is_free_mode()}",
+                flush=True,
+            )
+            print(f"[规划] 关节角 {mc.get_angles_plan()}  末端坐标 {mc.get_coords()}", flush=True)
+        except Exception as exc:
+            print(f"[提示] 读取扩展状态失败: {exc}", flush=True)
+        return angles
     finally:
-        mc._serial_port.close()
-    print(f"[协议层] get_angles 返回: {angles}", flush=True)
-
-    if not (isinstance(angles, list) and len(angles) == 6
-            and all(isinstance(v, (int, float)) for v in angles)):
-        print("  → Atom 无应答，逐条排查：", flush=True)
-        print("     1) 底座屏幕是否停在 Atom:ok", flush=True)
-        print("     2) 原配电源适配器是否接上（只插 USB 不够）", flush=True)
-        print("     3) USB 线是否为数据线、是否插在底座 Type-C 口", flush=True)
-        return None
-    return angles
+        mc.close()
 
 
 def main():

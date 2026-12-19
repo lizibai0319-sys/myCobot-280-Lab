@@ -421,6 +421,7 @@ class Console(QWidget):
         self.views.currentWidget().update()
         self.mode_badge()
         self.simBtn.setVisible(a.group<="06")
+        self.folder.setText("打开数据目录" if a.group >= "08" and a.command in ("measure","manual","export") else "打开任务目录")
         self.startBtn.setText("启动实机   F5" if a.moving else "运行任务   F5")
         self.editors={}
         self.populate()
@@ -439,6 +440,7 @@ class Console(QWidget):
         contents,form=box(QVBoxLayout,0,8)
         form.setContentsMargins(0,0,5,0)
         self.jogButtons={}
+        self.runChoice=None
         if self.recovering:
             form.addWidget(label("正在检查实机暂停状态。解除暂停后不会启动选中的实验。","hint",True))
         elif self.process and a.jog:
@@ -469,8 +471,9 @@ class Console(QWidget):
                              "02    确认顶部串口，关闭其他控制程序",
                              "03    运行后核对六轴角度和应答"):
                     form.addWidget(label(text,"muted",True))
-            if a.command=="analyze":
-                form.addWidget(label("数据位置    "+str(a.path.parent.name)+" / data","muted",True))
+            if a.group >= "08" and a.command in ("measure", "export") and not self.process:
+                self.batch_options(form, a)
+
             if a.group=="07" and a.command!="sample":
                 form.addWidget(label("新数据与随包样本分开保存。","muted",True))
             if a.group<="06" and not self.process:
@@ -478,21 +481,78 @@ class Console(QWidget):
         form.addStretch(1)
         self.scroll.setWidget(contents)
 
+    def batch_options(self,form,a):
+        measure = a.command == "measure"
+        combo = self.runChoice = QComboBox()
+        combo.addItem("新建独立批次" if measure else "最近批次", None)
+        root = a.path.parent / "data" / ".state"
+        for path in sorted(root.glob("*/config.json"), reverse=True):
+            try:
+                cfg=json.loads(path.read_text(encoding="utf-8"))
+                p=cfg["parameters"]
+                state=json.loads((path.parent/"progress.json").read_text(encoding="utf-8"))
+                if cfg["group"]!=a.group or p.get("csv") or p.get("trace_csv"):
+                    continue
+                if measure and (any(k.replace("-","_") not in p for k in self.editors) or p["cmd"]!="measure" or state["state"] in ("complete","early")):
+                    continue
+                if not measure and not any((path.parent/"records").glob("*.json")):
+                    continue
+                name=path.parent.name
+                combo.addItem(f'{name[:8]} {name[9:15]}  ·  {state["completed"]}/{state["planned"]}', (name,p))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        form.addWidget(label("新建或续跑本实验" if measure else "选择本实验批次", "muted"))
+        form.addWidget(combo)
+        if measure:
+            previous={k:e.text() for k,e in self.editors.items()}
+            def change():
+                selected=combo.currentData()
+                for k,e in self.editors.items():
+                    e.setText(str(selected[1][k.replace("-","_")]) if selected else previous[k])
+                    e.setReadOnly(bool(selected))
+            combo.currentIndexChanged.connect(change)
+            def preset(full):
+                combo.setCurrentIndex(0)
+                values=a.defaults()
+                if full and a.group=="09":
+                    values.update(offsets="0,1,3,5", trials="8")
+                if not full:
+                    values["trials"]="1"
+                    if a.group=="08":
+                        values["heights"]="120"
+                    if a.group=="10":
+                        values.update(gains="0.8",modes="1")
+                for key,val in values.items():
+                    if key in ("trials","heights","offsets","gains","modes"):
+                        self.editors[key].setText(val)
+            form.addLayout(row(button("小样试跑",lambda: preset(False),"small",29),
+                               button("正式分组",lambda: preset(True),"small",29)))
+        form.addWidget(label("原始 CSV 保存在本实验 data / runs 的独立批次中。","mini",True))
+
     def armed(self,enabled):
         self.ready=enabled
         for b in getattr(self,"jogButtons",{}).values():
             b.setEnabled(enabled)
         a=self.task
         self.context["x"].setText(("对中 X" if a.command=="probe" else "自动抓取 X") if a.group=="11" else "回零 X")
+        needs_confirm=(a.group=="08" and a.command=="measure"
+                       or a.group in ("09","10","11") and a.command in ("probe","measure"))
         for k,btn in self.context.items():
             show=(a.jog and k=="p" or a.key in ("12","14") and k=="c"
                   or k=="x" and (a.key=="7" or a.group=="11" and a.moving)
-                  or k in ("+","q") and a.group>="08" and a.devices and not a.jog)
+                  or k in ("+","q") and needs_confirm
+                  or k=="q" and a.group=="08" and a.command.startswith("probe"))
             btn.setVisible(bool(show))
             btn.setEnabled(enabled)
 
     def open_folder(self):
-        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.task.path.parent))):
+        path = self.task.path.parent
+        if self.task.group >= "08" and self.task.command in ("manual","measure","export"):
+            runs = path / "data" / "runs"
+            selected = self.runChoice.currentData() if self.runChoice else None
+            if runs.is_dir():
+                path = runs / selected[0] if selected else runs
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
             self.log(f"无法打开实验目录 {self.task.path.parent}")
 
     def help(self):
@@ -505,7 +565,7 @@ class Console(QWidget):
             "C 拍照，P 看状态。X 在 03 回零，在 11 切换到自动抓取。\n"
             "实验等待时点「继续」或按 Enter，Q 取消本轮。\n\n"
             "01–06 的模拟运行只调用虚拟设备，使用脚本默认值。\n"
-            "07 可用随包样本验证。08–11 离线分析读取对应目录的 CSV。\n"
+            "07 可用随包样本验证。08–11 独立采集原始 CSV，恢复 CSV 无需连接设备。\n"
             "软件停止需要通信正常。异常时请使用现场急停或断电。")
 
     def confirm(self,text):
@@ -521,6 +581,8 @@ class Console(QWidget):
             return
         a=self.task
         params={f:e.text() for f,e in self.editors.items()}
+        if self.runChoice is not None and self.runChoice.currentData():
+            params["_batch"]=self.runChoice.currentData()[0]
         port=self.ports.currentData()
         cam=self.cams.currentData()
         if recovery:
@@ -528,7 +590,7 @@ class Console(QWidget):
                 self.log("请先刷新设备并选择机械臂串口。")
                 return
             if not self.confirm(f"实机解除暂停与清错   ·   {port}\n\n"
-                    "先检查上电、静止和错误码。已暂停时先停止旧动作、核实停稳，如有错误码先尝试清除，再解除暂停。"
+                    "先检查上电、静止和错误码。已暂停时先停止旧动作、核实停稳，仅允许清除 32–34 号错误，再解除暂停。"
                     "无异常则不操作。不会归零或启动实验。\n\n"
                     "预期各轴保持原位，但恢复指令可能使旧动作继续。"
                     "请确认工作区和线缆已清空，人在活动范围外且能随时断电。"):
@@ -546,15 +608,26 @@ class Console(QWidget):
             if a.moving and not simulation:
                 info=f"{a.group}  {a.title}    ·    {port}\n\n{a.hint}\n"
                 if params:
-                    info+="\n"+"   ".join(FIELDS[k][0]+" "+v for k,v in params.items())+"\n"
+                    info+="\n"+"   ".join(FIELDS[k][0]+" "+v for k,v in params.items() if k in FIELDS)+"\n"
+                if params.get("_batch"):
+                    info+=f"续跑 {params['_batch']}，跳过已完成项目。请先处理上次中断并确认设备静止、夹爪空载。\n"
+                if a.command=="measure":
+                    count=int(params["trials"].strip())
+                    for k in ("heights","gains","modes","offsets"):
+                        if k in params:
+                            count*=len(params[k].replace("，",",").split(","))
+                    info+=f"本实验完整计划 {count*(2 if a.group=='08' else 1)} 次，组内自动重复。\n"
+                if a.group in ("09","11") and a.claw:
+                    info+="确认相机安装与手眼标定一致，夹爪空载，抓取高度适合当前物体。\n"
                 if cam:
                     info+=f"\n相机 {cam[0]}   {cam[1]}\n"
-                if not self.confirm(info+"\n启动前若检测到暂停或错误码，会先确认静止、清错并解除暂停。\n请确认底座固定、工作区和线缆无干涉，人员在活动范围外且能随时断电。"):
+                if not self.confirm(info+"\n启动前会检查暂停和错误。仅处理静止时的暂停及 32–34 号错误。\n请确认底座固定、工作区和线缆无干涉，人员在活动范围外且能随时断电。"):
                     return
-        self.saved[self.index]=params
+        self.saved[self.index]={k:v for k,v in params.items() if k in FIELDS}
         self.recovering=recovery
         self.sim=simulation
         self.cancelled=False
+        self.stop_unconfirmed=False
         self.pending=""
         self.decoder=codecs.getincrementaldecoder("utf-8")("replace")
         self.gauges.values=None
@@ -616,6 +689,8 @@ class Console(QWidget):
                     line=line.split("（只能")[0].split("先点一下")[0]+"按 Esc 或点击停止任务。"
                 else:
                     line=line.replace("Ctrl+C","Esc").replace("终端回车","继续按钮")
+                if "停止未确认" in line:
+                    self.stop_unconfirmed=True
                 self.log(line[:900])
 
     def update_event(self,event,value):
@@ -680,6 +755,10 @@ class Console(QWidget):
         status=("模拟已结束" if self.cancelled and self.sim else "任务已中止" if self.cancelled else "模拟通过" if not code and self.sim
                 else "已确认未暂停" if recovery and not code else "请核对暂停状态" if recovery
                 else "任务完成" if not code else f"未完成 · {code}")
+        if self.stop_unconfirmed:
+            status="停止未确认，请检查现场"
+        elif code==2 and self.task.command=="measure" and not self.cancelled:
+            status="未完成，请查看待补测项目"
         self.state.setText(status)
         self.feedback.setText(status+("，请查看运行记录" if code else ""))
         self.log(status)

@@ -1,5 +1,9 @@
 # 10 动得顺：视觉对中增益与运动模式对收敛过程的影响
 
+**[本实验独立操作单 · 下载、试跑、正式采集、取走 CSV](../docs/lab-10.md)**
+
+本实验独立运行。每个批次独立保存原始 CSV。可从控制台选旧批次续跑，命令行可用 --resume 批次编号。详见 [独立实验指南](../docs/update-09.md)。
+
 请保留同级的 `lab_control` 目录。08–11 共用串口、运动和到位检查。自动实验先到观察位，确认停稳后再打开相机。08 纯相机模式不连接机械臂，11 手动模式先预览并点动。运动指令应答后若持续 3 秒无实测位移，程序会请求停止。异常时不自动换路径或回位。请先核对实际桌面、夹爪和全程净空。
 
 **一句话**：绿色方块放在观察位画面中央附近，机械臂每次从**固定起始偏置位**（观察位平移 `--start-dx/--start-dy`，默认 `+20/+12 mm`）出发，用不同的**对中增益**（默认 `0.4 / 0.8`）和**运动模式**（`0=关节插补`、`1=直线插补`）反复做“拍照看像素误差 → 按增益移动 → 再看”的视觉对中闭环，记录每一步的像素误差、步长、到位误差和耗时。
@@ -14,15 +18,11 @@
 
 | 文件 | 作用 |
 |---|---|
-| `gain_converge.py` | 主脚本：`probe` / `measure` / `analyze` |
+| `gain_converge.py` | 主脚本：`probe` / `measure` / `export` |
 | `common.py` | 相机、绿色方块检测、CSV |
 | `calibration.json` | 相机内参 + 手眼 `T_ee_cam`（同 08，脚本只取主点 `cx/cy`） |
-| `data/gain_converge.csv` | 每次试验一行（汇总） |
-| `data/gain_converge_trace.csv` | 每个观测点/每步一行（画收敛曲线用） |
-| `result/gain_converge_summary.csv` | 各 `mode×增益` 收敛指标统计 |
-| `result/gain_converge_curve.csv` | 各 `mode×增益` 按迭代次数的平均误差曲线 |
-| `result/gain_converge_curve.png` | 收敛曲线图（装了 matplotlib 才生成） |
-| `result/gain_converge_report.txt` | 分析报告文本 |
+| `data/runs/批次编号/raw.csv` | 每次试验一行（汇总） |
+| `data/runs/批次编号/trace.csv` | 每个观测点/每步一行（画收敛曲线用） |
 
 ## 运行
 
@@ -40,8 +40,6 @@ python3 -u gain_converge.py measure --gains 0.4 --modes 1 --trials 8            
 # 跳过每组的回车确认：加 --yes
 # Windows 加 --port COM5；相机默认 --cam 0
 
-# 3) 分析：分组收敛指标 + 平均收敛曲线 + 报告
-python3 -u gain_converge.py analyze
 ```
 
 ## 坐标系约定
@@ -101,25 +99,13 @@ python3 -u gain_converge.py analyze
 - 收敛的那一行只有观测值，动作列为空；中间每行“观测值 + 随后做的动作”
 - `pos_err_mm` 是本次指令目标与该次读回实际坐标的位置误差（mm）
 
-## 分析输出怎么读
-
-- **report 一、分组收敛指标**：每组 n、收敛次数、收敛率、迭代均值/中位数、平均用时、初始误差、末误差、平均超调、最大到位误差、总路程、截断组次数。
-- **report 二、收敛曲线**：每个 `mode×增益` 在各迭代次数的平均像素误差（括号里是该点的样本数）。
-- **曲线 CSV**：`mode, gain, iter, n, mean_err_px, std_err_px, mean_abs_du, mean_abs_dv`，可直接用 Excel/Python 画“平均误差–迭代”折线；`curve.png` 是自动画好的版本。
-- **怎么读**：
-  - 增益小 → 每步修正少、迭代多、耗时长，一般不过冲；增益大 → 迭代少、用时短，但接近/超过 1 容易超调。
-  - `mode 0`（关节插补）与 `mode 1`（直线插补）同增益对比：迭代次数、单步到位误差、总路程（直线应更接近初始误差）。
-  - 若某组 `clamped_n/截断组 > 0`，说明单步被 `--max-step` 截断，前期差异被掩盖，应加大 `--max-step` 或减小起始偏置重测。
-  - 结论只在测过的增益、模式、起始偏置和方块位置范围内成立，不要外推。
-
 ## 常见问题
 
 - **初始误差太小/各增益都是 1 步收敛**：方块太靠近画面中心或 `--start-dx/--start-dy` 太小；保持默认 `+20/+12` 或按需加大（单轴不要超过 60 mm，否则可能出视野）。
 - **起始偏置位看不到绿色方块**：`start_dx/start_dy` 太大或方块放得太靠边；先把方块放画面中心附近，或减小偏置。
 - **probe 对中失败**：看看是不是光照/阈值问题（`--mask` 调试用 08 的 `scale_k.py` 也行），或增益太大导致振荡未收敛（先用 `--align-gain 0.4` 试）。
-- **分析说没有 trace 文件**：只采了主 CSV 或 trace 路径不一致；`analyze --csv ... --trace-csv ...` 指向同一次运行的 trace 文件。
 - **`--grasp-z` 相关**：本课题不下抓，不需要设抓取高度。
-- **依赖**：`probe/measure` 需要机械臂 + 相机 + `pymycobot`；`analyze` 不需要硬件，`matplotlib` 没有也能跑（只是不生成 png）。
+- **依赖**：`probe/measure` 需要机械臂 + 相机 + `pymycobot`。
 
 ## 前提与安全
 

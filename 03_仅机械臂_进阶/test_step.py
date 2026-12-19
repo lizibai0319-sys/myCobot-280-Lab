@@ -18,7 +18,7 @@
 import os
 
 from pymycobot import MyCobot280
-from motion_checks import prepare_segments, require_position, run_segments
+from motion_checks import prepare_segments, require_position, run_segments, stop_robot
 import time
 
 DEVICE = os.environ.get("MYCOBOT_PORT", "/dev/ttyACM0")
@@ -111,7 +111,7 @@ def main():
         err = mc.get_error_information()
         print("[目标动作后] 错误码:", err, flush=True)
     except BaseException:
-        mc.stop()
+        stop_robot(mc)
         raise
     finally:
         mc.close()

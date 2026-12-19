@@ -17,7 +17,7 @@ from pathlib import Path
 _ROOT = str(Path(__file__).resolve().parents[1])
 if _ROOT not in sys.path:
     sys.path.append(_ROOT)
-from demo_arrival import prepare_demo, wait_arrival, validate_pose
+from demo_arrival import prepare_demo, send_checked, wait_arrival, validate_pose
 
 from pymycobot import MyCobot280
 
@@ -56,10 +56,15 @@ def move_joint(mc, joint_id, angle, speed=SPEED):
         send_angle 是异步的 —— 发完立刻返回，必须核对实际角度并等待停稳。
     """
     target = validate_pose(mc.get_angles())
+    lo = mc.get_joint_min_angle(joint_id)
+    hi = mc.get_joint_max_angle(joint_id)
+    if type(lo) in (int, float) and type(hi) in (int, float) and -180 <= lo < hi <= 180:
+        if not (lo <= angle <= hi):
+            raise RuntimeError(f"J{joint_id} 目标 {angle}° 超出限位 [{lo}, {hi}]")
     target[joint_id - 1] = angle
     print(f"→ 关节 {joint_id} 转到 {angle}°（速度 {speed}）", flush=True)
-    mc.send_angle(joint_id, angle, speed)
-    wait_arrival(mc, target)
+    initial = send_checked(mc, f"J{joint_id}->{angle}°", target, mc.send_angle, joint_id, angle, speed)
+    wait_arrival(mc, target, initial=initial)
 
 
 def print_joint_limits(mc):
@@ -82,14 +87,16 @@ def print_joint_limits(mc):
 def main():
     """主流程：连接 -> 转关节 5 -> 打印全部关节限位。"""
     mc = connect()
+    try:
+        # 关节 5 是腕部俯仰关节，-110° 让末端朝下
+        move_joint(mc, 5, -110)
 
-    # 关节 5 是腕部俯仰关节，-110° 让末端朝下
-    move_joint(mc, 5, -110)
+        print("\n各关节软件限位：", flush=True)
+        print_joint_limits(mc)
 
-    print("\n各关节软件限位：", flush=True)
-    print_joint_limits(mc)
-
-    print(f"\n错误码: {mc.get_error_information()}", flush=True)
+        print(f"\n错误码: {mc.get_error_information()}", flush=True)
+    finally:
+        mc.close()
 
 
 if __name__ == "__main__":

@@ -71,6 +71,7 @@ def open_camera(index):
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, cfg.CALIB_WIDTH)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, cfg.CALIB_HEIGHT)
     if not cap.isOpened():
+        cap.release()
         raise RuntimeError("打不开相机 {0}".format(index))
     return cap
 
@@ -209,10 +210,12 @@ def main():
     log("=" * 60)
 
     cap = open_camera(args.cam)
-    frame = grab_frame(cap, args.frames)
+    try:
+        frame = grab_frame(cap, args.frames)
+    finally:
+        cap.release()
     if frame is None:
         raise RuntimeError("取不到图像")
-    cap.release()
 
     os.makedirs(args.save_dir, exist_ok=True)
     p_color = os.path.join(args.save_dir, "frame.png")

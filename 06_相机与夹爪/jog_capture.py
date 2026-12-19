@@ -44,8 +44,14 @@ myCobot 280 键盘点动 + 相机拍照
 import argparse
 import csv
 import os
+from pathlib import Path
 import sys
 import time
+
+_ROOT = str(Path(__file__).resolve().parents[1])
+if _ROOT not in sys.path:
+    sys.path.append(_ROOT)
+from demo_arrival import check_servos, check_state, enable_serial_timeouts, stop_robot
 
 import cv2
 
@@ -111,31 +117,35 @@ def log(msg):
 
 def connect_robot(port, baud):
     """
-    连接机械臂、清空残留动作与错误码，并切到刷新模式。
-
-    参数:
-        port —— 串口设备节点，如 /dev/ttyACM0（Windows 用 COMx）
-        baud —— 波特率，M5 固定 115200
-    返回:
-        MyCobot280 实例
-    异常:
-        RuntimeError —— get_angles 拿不到 6 个数（通信不通）
-    注意:
-        点动场景不要每条指令前 stop()，否则动作会一顿一顿；
-        set_fresh_mode(1) 让新指令直接顶掉未执行的旧指令，队列自然不堆积。
+    连接机械臂、先确认通信与状态，再按需切到刷新模式（不盲目 stop/清错）。
     """
     mc = MyCobot280(port, baud)
-    time.sleep(0.5)
-
-    mc.stop()
-    mc.set_fresh_mode(1)
-    mc.clear_error_information()
+    enable_serial_timeouts(mc)
+    time.sleep(0.3)
 
     angles = read_angles(mc)
     if angles is None:
+        mc.close()
         raise RuntimeError(
             "机械臂通信失败：%s 无有效应答。检查 Atom:ok / 电源 / "
             "串口是否被别的程序占用 / 串口号是否正确" % port)
+
+    try:
+        if check_state(mc):
+            raise RuntimeError("机械臂仍在运动，未启动点动")
+        check_servos(mc)
+        mode = mc.get_fresh_mode()
+        if mode != 1:
+            ack = mc.set_fresh_mode(1)
+            if ack not in (1, None):
+                raise RuntimeError(f"切换刷新模式失败，应答 {ack}")
+            time.sleep(0.35)
+            mode = mc.get_fresh_mode()
+        if mode != 1 or check_state(mc):
+            raise RuntimeError(f"无法确认刷新模式（当前 {mode}）或静止状态")
+    except BaseException:
+        mc.close()
+        raise
 
     log("[OK] 机械臂已连接，当前角度: %s" % angles)
     try:
@@ -318,7 +328,10 @@ class Jogger:
             return False
 
         try:
-            self.mc.send_angles([round(v, 2) for v in self.target], self.speed)
+            ack = self.mc.send_angles([round(v, 2) for v in self.target], self.speed)
+            if ack != 1:
+                self.note = "send ack=%s" % ack
+                log("[警告] 下发关节角未获确认（应答 %s）" % ack)
         except Exception as exc:
             self._pending = False
             self.note = "send fail: %s" % exc
@@ -611,6 +624,7 @@ def main():
 
     angles = read_angles(mc)
     if angles is None:
+        mc.close()
         log("[错误] 读取初始角度失败")
         return 1
 
@@ -618,10 +632,7 @@ def main():
         cap = open_camera(args.cam)
     except Exception as exc:
         log("[错误] %s" % exc)
-        try:
-            mc.stop()
-        except Exception:
-            pass
+        mc.close()
         return 1
 
     jogger = Jogger(mc, angles, args.step, args.speed)
@@ -715,7 +726,7 @@ def main():
         except Exception:
             pass
         try:
-            mc.stop()
+            stop_robot(mc)
         except Exception:
             pass
         log("[退出] 本次运行共拍 %d 张；输出目录: %s" % (saved, out_dir))
@@ -723,6 +734,7 @@ def main():
             log("[退出] 错误码: %s" % mc.get_error_information())
         except Exception:
             pass
+        mc.close()
     return 0
 
 

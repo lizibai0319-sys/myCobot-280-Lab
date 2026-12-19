@@ -21,7 +21,7 @@ from pathlib import Path
 _ROOT = str(Path(__file__).resolve().parents[1])
 if _ROOT not in sys.path:
     sys.path.append(_ROOT)
-from demo_arrival import prepare_demo, wait_arrival, validate_pose
+from demo_arrival import prepare_demo, send_checked, stop_robot, wait_arrival, validate_pose
 
 from pymycobot import MyCobot280
 import time
@@ -72,8 +72,9 @@ def go_home():
         send_angles 是异步的，连续检查运动状态和关节角。
     """
     log("→ 归零")
-    mc.send_angles([0, 0, 0, 0, 0, 0], SPEED)
-    wait_arrival(mc, [0] * 6)
+    target = [0, 0, 0, 0, 0, 0]
+    initial = send_checked(mc, "归零", target, mc.send_angles, target, SPEED)
+    wait_arrival(mc, target, initial=initial)
 
 
 def get_pose():
@@ -106,8 +107,8 @@ def move_z(start_coords, delta):
     target = list(start_coords)
     target[2] = round(target[2] + delta, 2)
     log(f"移动 Z {delta:+.1f}mm → {target}")
-    mc.send_coords(target, SPEED, 1)   # mode=1 走直线
-    wait_arrival(mc, target, coords=True)
+    initial = send_checked(mc, f"Z {delta:+.1f}mm", target, mc.send_coords, target, SPEED, 1, coords=True)   # mode=1 走直线
+    wait_arrival(mc, target, coords=True, initial=initial)
     log(f"到达: {mc.get_coords()}")
 
 
@@ -138,8 +139,8 @@ def demo2_cartesian():
     start = validate_pose(mc.get_coords())
     move_z(start, -30)                 # 下降 30mm
     log("→ 末端将向上返回原来的观察高度。")
-    mc.send_coords(start, SPEED, 1)
-    wait_arrival(mc, start, coords=True)
+    initial = send_checked(mc, "返回观察高度", start, mc.send_coords, start, SPEED, 1, coords=True)
+    wait_arrival(mc, start, coords=True, initial=initial)
     log(f"返回: {mc.get_coords()}")
 
 
@@ -195,8 +196,8 @@ def demo4_modes():
     target = list(cur)
     target[0] = round(target[0] + 20, 2)   # X +20mm
     log("→ 末端沿基座 X 正向平移 20 mm。")
-    mc.send_coords(target, SPEED, 1)
-    wait_arrival(mc, target, coords=True)
+    initial = send_checked(mc, "X +20mm", target, mc.send_coords, target, SPEED, 1, coords=True)
+    wait_arrival(mc, target, coords=True, initial=initial)
     log(f"到达: {mc.get_coords()}")
 
     mc.set_fresh_mode(1)
@@ -228,8 +229,7 @@ def main():
         demo3_sync()
         demo4_modes()
     except BaseException:
-        mc.stop()
-        mc.set_fresh_mode(1)
+        stop_robot(mc)
         raise
     finally:
         mc.close()

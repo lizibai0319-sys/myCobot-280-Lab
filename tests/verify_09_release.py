@@ -10,11 +10,11 @@ LABS = {next(ROOT.glob(prefix + "_*")).name: [script, "common.py"] for prefix, s
     ("08", "scale_k.py"), ("09", "offset_place.py"),
     ("10", "gain_converge.py"), ("11", "grasp_kumquat.py"),
 )}
-UI = ["catalog.py", "launcher.py", "task_worker.py"]
-SOURCES = {**LABS, "lab_control": ["__init__.py", "motion.py", "robot_link.py", "gripper.py", "grasp.py"],
+UI = ["catalog.py", "launcher.py", "task_worker.py", "gui.py"]
+SOURCES = {**LABS, "lab_control": ["__init__.py", "motion.py", "robot_link.py", "gripper.py", "grasp.py", "vision.py", "batch.py"],
            "ui": UI}
 OUT = ROOT / "outputs"
-PATCH = OUT / "myCobot-08-11-update-v1.0.1.zip"
+PATCH = OUT / "myCobot-08-11-update-v1.1.0.zip"
 
 
 def package_patch():
@@ -23,6 +23,8 @@ def package_patch():
             source = ROOT / ("windows" if folder == "ui" else folder)
             for name in names:
                 z.write(source / name, f"{PATCH.stem}/{folder}/{name}")
+        for number in ("08","09","10"):
+            z.write(ROOT / f"docs/lab-{number}.md", f"{PATCH.stem}/docs/lab-{number}.md")
         z.write(ROOT / "docs/update-09.md", f"{PATCH.stem}/README.md")
     digest = hashlib.sha256(PATCH.read_bytes()).hexdigest()
     PATCH.with_suffix(".sha256").write_text(f"{digest}  {PATCH.name}\n", encoding="ascii")
@@ -31,7 +33,7 @@ def package_patch():
 def check_build(platform):
     ui = "windows" if platform == "Windows-x64" else "console"
     with zipfile.ZipFile(OUT / f"myCobot-{platform}.zip") as z, zipfile.ZipFile(PATCH) as patch:
-        assert patch.testzip() is None and len(patch.namelist()) == sum(map(len, SOURCES.values())) + 1
+        assert patch.testzip() is None and len(patch.namelist()) == sum(map(len, SOURCES.values())) + 4
         for folder, names in SOURCES.items():
             for name in names:
                 blob = patch.read(f"{PATCH.stem}/{folder}/{name}")

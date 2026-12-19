@@ -243,7 +243,8 @@ class Test09(unittest.TestCase):
             if command == "measure":
                 argv += ["--offsets","0","--trials","1","--csv",str(path)]
             args = task.build_parser().parse_args(argv)
-            rc = task.run_hardware(args)
+            with patch.object(task, "DATA_DIR", td):
+                rc = task.run_hardware(args)
             self.assertTrue(robot.closed)
             self.logs = output.getvalue()
             self.events = robot.events

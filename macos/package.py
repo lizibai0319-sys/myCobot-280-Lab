@@ -55,9 +55,12 @@ def assets(arch):
 
 def sources():
     tracked = subprocess.check_output(["git","ls-files","-z"],cwd=ROOT).decode("utf-8")
-    paths = {p for p in tracked.split("\0") if p[:2].isdigit()}
+    paths = {p for p in tracked.split("\0") if p[:2].isdigit() and not {"data","result"}.intersection(Path(p).parts)}
     paths.update(("lab_control/__init__.py", "lab_control/robot_link.py", "lab_control/motion.py",
-        "lab_control/gripper.py", "lab_control/grasp.py",
+        "lab_control/gripper.py", "lab_control/grasp.py", "lab_control/batch.py",
+        "lab_control/vision.py", "docs/update-09.md",
+        "tests/test_09.py", "tests/test_labs.py", "tests/test_batches.py",
+        "docs/lab-08.md", "docs/lab-09.md", "docs/lab-10.md",
         "03_仅机械臂_进阶/motion_checks.py", "demo_arrival.py", "START.command",
                   "MENU.command", "CHECK.command", "macos/run.sh"))
     for name in sorted(paths):

@@ -13,6 +13,8 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
+from lab_control import robot_link
 from catalog import ACTIONS
 import launcher
 
@@ -20,7 +22,7 @@ events = queue.Queue(maxsize=1)
 cancel = threading.Event()
 armed = threading.Event()
 active = []
-command_lock = threading.Lock()
+command_lock = threading.RLock()
 last_frame = 0.
 wire = sys.stdout
 
@@ -54,6 +56,19 @@ def pipe_chunks():
         yield chunk
 
 
+def _is_open(robot):
+    port = getattr(robot, "_serial_port", None)
+    return bool(port is not None and getattr(port, "is_open", False))
+
+
+def stop_robot(robot, retries=3, delay=0.15, force=False):
+    try:
+        return robot_link.stop_robot(robot, retries, delay, force)
+    except RuntimeError as exc:
+        print(f"[警告] 停止未确认，请远离运动范围并在必要时断电。{exc}", flush=True)
+        return -1
+
+
 def watch():
     """GUI 关闭或管道断开也走停止流程，单次至多保留一个待处理键。"""
     buf = b""
@@ -71,10 +86,13 @@ def watch():
                         pass
     finally:
         cancel.set()
-        for robot in list(active):
+        with command_lock:
+            robots = list(active)
+        for robot in robots:
             try:
                 with command_lock:
-                    robot.stop()
+                    if robot in active:
+                        stop_robot(robot)
             except Exception:
                 pass
 
@@ -143,7 +161,7 @@ def check_controller(robot, require_ready):
     for label, value, normal, reason in (
         ("上电", power, 1, "机械臂未上电，请检查底座和外接电源"),
         ("运动", moving, 0, "机械臂仍在运动，请等待停稳"),
-        ("暂停", paused, 0, "控制器已暂停。请先清场，再使用顶部的「解除暂停」"),
+        ("暂停", paused, 0, "控制器已暂停（停止或超时后 myCobot 280 会保持暂停=1）。请先清场，再使用顶部的「解除暂停 / 清错」"),
     ):
         if value not in (0, 1):
             issues.append(f"{label}状态回读异常（{value}），请检查通信")
@@ -151,11 +169,48 @@ def check_controller(robot, require_ready):
             issues.append(reason)
     if err != 0:
         issues.append(f"控制器错误码回读为 {describe_error(err)}，请先清场确认安全，再使用顶部「解除暂停」清除或重启控制器")
+    try:
+        fresh = robot.get_fresh_mode()
+        servo = robot.is_all_servo_enable()
+        free = robot.is_free_mode()
+        plan = robot.get_angles_plan()
+        print(f"[状态详情] 刷新模式 {fresh}  六轴使能 {servo}  拖动 {free}  规划角 {plan}", flush=True)
+        if servo == 0:
+            issues.append("六轴未全部使能，无法运动")
+        if free == 1:
+            issues.append("控制器处于拖动模式，请关闭拖动后再启动")
+    except Exception:
+        pass
     if issues:
         detail = "。".join(issues)
         if require_ready:
             raise SystemExit("[未启动] " + detail)
         print("[提示] " + detail, flush=True)
+
+
+def install_read_timeouts(cls):
+    """为 Windows 实机串口放宽应答与 STOP/RESUME 读取超时；不影响测试桩。"""
+    from pymycobot.common import read as sdk_read
+    orig_read = cls._read
+    if orig_read is not sdk_read or getattr(orig_read, "_mycobot_timeout_wrapped", False):
+        return
+    timeouts = robot_link._ack_timeouts()
+    from pymycobot.common import ProtocolCode as P
+    orig_res = cls._res
+    if orig_res.__module__ == cls.__module__:
+        def exchange_once(robot, frame, reply, code):
+            if code in (P.STOP, P.RESUME, P.CLEAR_ERROR_INFO):
+                return robot_link.single_exchange(robot, frame, code)
+            return orig_res(robot, frame, reply, code)
+        cls._res = exchange_once
+
+    def read_with_timeout(robot, genre, *args, **kwargs):
+        if "timeout" not in kwargs and genre in timeouts:
+            kwargs["timeout"] = timeouts[genre]
+        return orig_read(robot, genre, *args, **kwargs)
+
+    read_with_timeout._mycobot_timeout_wrapped = True
+    cls._read = read_with_timeout
 
 
 def install_bridge(action):
@@ -176,43 +231,66 @@ def install_bridge(action):
     def sleep(seconds):
         if cancel.wait(max(0., seconds)):
             raise Cancelled
-    time.sleep = sleep
+    if action.group < "08":
+        time.sleep = sleep
     init = MyCobot280.__init__
     exchange = MyCobot280._mesg
+    install_read_timeouts(MyCobot280)
 
     def connect(robot, *args, **kwargs):
         if not action.devices or not ("R" in action.devices or "S" in action.devices):
             raise RuntimeError("此操作不使用串口")
         check_stop()
         init(robot, *args, **kwargs)
+        robot._stop_confirmed = False
+        orig_close = robot.close
+
+        def safe_close():
+            with command_lock:
+                if robot in active:
+                    active.remove(robot)
+                return orig_close()
+
+        robot.close = safe_close
         if action.group in ("08", "09", "10", "11"):
             robot.check_cancelled = check_stop
-        if action.moving:
+        try:
+            if action.moving:
+                check_stop()
+                clear_pause(robot, quiet=True)
+            if action.moving or action.key=="1":
+                check_stop()
+                check_controller(robot, action.moving)
+            if action.moving:
+                angles = robot.get_angles()
+                if not isinstance(angles,list) or len(angles)!=6 or robot.get_error_information()!=0:
+                    raise RuntimeError("机械臂角度或错误状态异常，请先运行 01 诊断。")
+                if action.claw:
+                    for attempt in range(3):
+                        val = robot.get_gripper_value()
+                        if type(val) is int and 0 <= val <= 100:
+                            break
+                        if attempt < 2:
+                            time.sleep(.12)
+                    else:
+                        raise RuntimeError(f"夹爪读数 {val} 无效，未启动动作。请检查夹爪。")
+                with command_lock:
+                    if robot not in active:
+                        active.append(robot)
             check_stop()
-            clear_pause(robot, quiet=True)
-        if action.moving or action.key=="1":
-            check_stop()
-            check_controller(robot, action.moving)
-        if action.moving:
-            angles = robot.get_angles()
-            if not isinstance(angles,list) or len(angles)!=6 or robot.get_error_information()!=0:
-                raise RuntimeError("机械臂角度或错误状态异常，请先运行 01 诊断。")
-            if action.claw:
-                for attempt in range(3):
-                    val = robot.get_gripper_value()
-                    if type(val) is int and 0 <= val <= 100:
-                        break
-                    if attempt < 2:
-                        time.sleep(.12)
-                else:
-                    raise RuntimeError(f"夹爪读数 {val} 无效，未启动动作。请检查夹爪。")
-            if robot not in active:
-                active.append(robot)
-        check_stop()
+        except BaseException:
+            with command_lock:
+                if robot in active:
+                    stop_robot(robot)
+            safe_close()
+            raise
 
     def message(robot, code, *args, **kw):
         if code != P.STOP:
             check_stop()
+        if code in (P.RESUME, P.SEND_ANGLE, P.SEND_ANGLES, P.SEND_COORD,
+                    P.SEND_COORDS, P.SET_GRIPPER_STATE, P.SET_GRIPPER_VALUE):
+            robot._stop_confirmed = False
         if code == P.SEND_ANGLE:
             emit("motion", f"J{args[0]} 将转到 {args[1][0]/100:g}°")
         elif code == P.SEND_ANGLES:
@@ -225,6 +303,8 @@ def install_bridge(action):
         if code != P.STOP:
             check_stop()
         result = exchange(robot,code,*args,**kw)
+        if code == P.STOP and result == 1:
+            robot._stop_confirmed = True
         if code == P.GET_ANGLES and isinstance(result,list) and len(result)==6:
             emit("angles",result)
         if code == P.GET_COORDS and isinstance(result,list) and len(result)==6:
@@ -276,6 +356,7 @@ def run(action, params, port, camera, simulation):
         if not any([c.index,c.name,c.path]==camera for c in launcher.camera_devices()):
             raise RuntimeError("相机列表已变化，请刷新后重新选择。")
         os.environ["MYCOBOT_CAM"] = str(camera[0])
+        os.environ["MYCOBOT_CAMERA_PATH"] = str(camera[2] or camera[1])
         if action.group != "05":
             args.extend(["--cam",str(camera[0])])
     if action.group == "07":
@@ -306,72 +387,16 @@ def run(action, params, port, camera, simulation):
 
 
 def clear_pause(robot, quiet=False):
-    """只允许从静止状态恢复或清除可恢复错误码，不重发实验目标。"""
-    def sample():
-        check_stop()
-        state = (robot.is_power_on(), robot.is_moving(), robot.is_paused(),
-                 robot.get_error_information())
-        power, moving, paused, err = state
-        if power != 1 or moving != 0 or paused not in (0, 1) or type(err) is not int or err < 0:
-            raise RuntimeError(f"状态异常，上电、运动、暂停、错误码分别为 {state}")
-        angles = robot.get_angles()
-        if not isinstance(angles, list) or len(angles) != 6 or not all(
-                isinstance(v, (int, float)) and math.isfinite(v) for v in angles):
-            raise RuntimeError("六轴角度回读失败")
-        return paused, err, angles
-
-    paused, err, baseline = sample()
-    if quiet and err not in (0, 32, 33, 34):
-        raise RuntimeError(f"错误码 {describe_error(err)}，禁止自动清错。请先检查现场和设备")
-    if not paused and err == 0:
-        if not quiet:
-            print("控制器未暂停且无错误码，没有发送停止、清错或恢复指令。", flush=True)
-        return
-    if robot not in active:
-        active.append(robot)
-    def verify():
-        cur_paused, cur_err, angles = sample()
-        if any(abs(a - b) > .5 for a, b in zip(angles, baseline)):
-            raise RuntimeError("关节角变化超过 0.5°，请检查现场")
-        return cur_paused, cur_err
-
-    if paused:
-        print("已暂停，先停止旧动作。预期六轴保持原位。", flush=True)
-        check_stop()
-        if robot.stop() != 1:
-            raise RuntimeError("未收到停止确认，不发送恢复指令")
-        time.sleep(.45)
-        for _ in range(3):
-            time.sleep(.12)
-            paused, err = verify()
-    if err != 0:
-        print(f"检测到错误码 {describe_error(err)}，正在清除错误寄存器…", flush=True)
-        check_stop()
-        robot.clear_error_information()
-        time.sleep(.15)
-        paused, err = verify()
-        if err != 0:
-            raise RuntimeError(f"错误码 {describe_error(err)} 未能清除，请检查现场或重启控制器")
-    if paused:
-        print("已确认静止，准备解除暂停。若出现意外运动请立即断电。", flush=True)
+    def register():
         with command_lock:
-            check_stop()
-            if robot.resume() != 1:
-                raise RuntimeError("恢复应答异常，请重新诊断")
-        for _ in range(8):
-            check_stop()
-            if robot.is_moving() != 0:
-                raise RuntimeError("恢复后无法确认静止，请检查现场")
-            time.sleep(.06)
-    for _ in range(3):
-        cur_paused, cur_err = verify()
-        if cur_paused != 0 or cur_err != 0:
-            raise RuntimeError(f"控制器仍未恢复（暂停 {cur_paused}，错误码 {cur_err}）")
-    print("复位与清错完成，连续三次确认静止、暂停 0、错误码 0。", flush=True)
+            if robot not in active:
+                active.append(robot)
+    return robot_link.recover_stationary(robot, quiet, check_stop, register, command_lock, stop_robot)
 
 
 def recover(port, automatic=False):
     from pymycobot import MyCobot280
+    install_read_timeouts(MyCobot280)
     if not port or port not in [p.device for p in launcher.serial_ports()]:
         raise SystemExit("请刷新设备后重新选择机械臂串口。")
     check_stop()
@@ -381,7 +406,7 @@ def recover(port, automatic=False):
     except BaseException:
         if robot in active:
             with command_lock:
-                robot.stop()
+                stop_robot(robot, force=True)
         raise
     finally:
         if robot in active:
@@ -408,11 +433,19 @@ def main():
     except Cancelled:
         return 130
     finally:
-        for robot in active:
+        with command_lock:
+            robots = list(active)
+        for robot in robots:
             try:
-                if robot._serial_port.is_open:
+                with command_lock:
+                    if not _is_open(robot):
+                        if robot in active:
+                            active.remove(robot)
+                        continue
                     if cancel.is_set() or sys.exc_info()[0] is not None:
-                        robot.stop()
+                        if not getattr(robot, "_stop_confirmed", False):
+                            if stop_robot(robot) == 1:
+                                print("[提示] 停止已确认；myCobot 280 停止后可能保持暂停=1，下次启动实机任务或点击「解除暂停 / 清错」会先核实静止再恢复。", flush=True)
                     else:
                         robot.get_angles()
                         robot.get_coords()

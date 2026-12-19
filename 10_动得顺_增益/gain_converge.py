@@ -13,7 +13,7 @@
 
 运行:
     python3 -u gain_converge.py probe                  # 只做一次对中并打印收敛过程，不写数据
-    python3 -u gain_converge.py measure                # 正式采集，写 data/gain_converge.csv
+    python3 -u gain_converge.py measure                # 正式采集，写 data/runs/批次编号/raw.csv
     python3 -u gain_converge.py measure --gains 0.4,0.8,1.2 --modes 1 --trials 5
     python3 -u gain_converge.py analyze                # 统计收敛指标 + 输出收敛曲线数据
     Windows 加 --port COM5；相机默认 --cam 0
@@ -45,8 +45,8 @@
     起始偏置不能超出视野：默认 (+20, +12) mm，初始误差约 85px（约 23mm）。
 
 输出:
-    data/gain_converge.csv           每次试验一行（公共 8 列 + 扩展列）
-    data/gain_converge_trace.csv     每个观测点/每步一行（画收敛曲线用）
+    data/runs/批次编号/raw.csv           每次试验一行（公共 8 列 + 扩展列）
+    data/runs/批次编号/trace.csv     每个观测点/每步一行（画收敛曲线用）
     result/gain_converge_summary.csv 各 mode×增益 收敛指标统计
     result/gain_converge_curve.csv   各 mode×增益 按迭代次数的平均误差曲线
     result/gain_converge_curve.png   收敛曲线图（有 matplotlib 时生成）
@@ -64,6 +64,7 @@ import numpy as np
 import cv2
 
 import common
+from lab_control import vision, batch
 from lab_control import motion, robot_link
 from lab_control.motion import move_to
 
@@ -91,7 +92,7 @@ DEFAULT_PROBE_MM = 8.0      # 粗测“像素↔毫米”和方向时先走的�
 DEFAULT_ALIGN_TOL = 3.0     # 对中容差（像素），3px ≈ 1mm
 DEFAULT_MAX_STEP = 40.0     # 对中单次最大修正毫米数（避免增益被截断掩盖）
 DEFAULT_ALIGN_ITERS = 20    # 对中最多迭代次数（增益 0.4 约 8~9 次收敛）
-ALIGN_POS_TOL = 1.5         # 单次移动到位容差（mm），比普通的 5mm 严
+ALIGN_POS_TOL = motion.VISION_XY_TOL
 CAP_FLUSH_SEC = 0.5
 
 MODE_NAMES = {0: "关节", 1: "直线"}
@@ -217,7 +218,7 @@ def confirm(prompt):
         True 继续 / False 跳过
     """
     if not sys.stdin.isatty():
-        return True
+        raise RuntimeError("需使用交互终端或控制台确认")
     try:
         answer = input(prompt).strip().lower()
     except (EOFError, KeyboardInterrupt):
@@ -312,12 +313,12 @@ class MeasureView:
             True 继续 / False 跳过
         说明:
             按键只对当前有焦点的窗口生效：画面窗口里按 回车/空格 开始、q 跳过；
-            终端里按 回车 开始、输入 q 回车 跳过。非交互终端直接通过。
+            终端里按 回车 开始、输入 q 回车 跳过。非交互终端拒绝自动确认。
         """
         if not self.enabled:
             return confirm(prompt)
         if not sys.stdin.isatty():
-            return True
+            raise RuntimeError("需使用交互终端或控制台确认")
         common.log(prompt)
         while True:
             if not self.enabled:
@@ -329,7 +330,12 @@ class MeasureView:
                 return False
             ch = _poll_stdin()
             if ch is not None:
-                return ch.strip().lower() != "q"
+                c = ch.strip().lower()
+                if c == "q":
+                    return False
+                if ch in ("\r", "\n", " ") or c == "":
+                    return True
+            time.sleep(0.02)
 
     def preview(self, cap, status=""):
         """
@@ -417,116 +423,13 @@ def _poll_stdin():
 
 
 def capture_green(cap, settle=0.12, tries=5, stable_px=3.0):
-    """
-    抓一帧新鲜稳定的画面并检测绿色方块。
-
-    参数:
-        cap       —— 已打开的相机
-        settle    —— 两次取图间隔（秒）
-        tries     —— 最多尝试次数
-        stable_px —— 连续两帧中心差 ≤ 该值（像素）才认为稳定
-    返回:
-        (frame, det)；det 为 None 表示没检测到
-    """
-    common.flush_camera(cap, CAP_FLUSH_SEC)
-    frame = None
-    det = None
-    prev = None
-    have_prev = False
-    for _ in range(max(1, int(tries))):
-        time.sleep(settle)
-        frame = common.grab_frame(cap, discard=0)
-        det = common.detect_green(frame)
-        if have_prev:
-            if prev is None and det is None:
-                break
-            if prev is not None and det is not None:
-                if (abs(det["u"] - prev["u"]) <= stable_px
-                        and abs(det["v"] - prev["v"]) <= stable_px):
-                    break
-        prev = det
-        have_prev = True
-    return frame, det
+    return vision.stable_capture(cap, common, common.detect_green, time,
+                                 CAP_FLUSH_SEC, settle, tries, stable_px)
 
 
 
 def calibrate_view(mc, cap, args, cfg, win=None):
-    """
-    在观察位粗测：像素↔毫米比例，以及 X/Y 移动对应图像方向的正负号。
-
-    参数:
-        mc   —— MyCobot280
-        cap  —— 相机
-        args —— 命令行参数
-        cfg  —— 标定数据（取主点）
-        win  —— MeasureView 或 None（有则同步刷新预览窗口）
-    说明:
-        图像坐标：u 横向/列索引（向右为正），v 纵向/行索引（向下为正）；
-        相机光学系：Xc 沿 u 向右、Yc 沿 v 向下、Zc 沿光轴向前。
-        本机默认姿态 rx/ry/rz=180/0/45 下光轴朝下，基座 +X ↔ 图像 v、+Y ↔ 图像 u；
-        因此 kx 是“基座 X 方向 mm/px”（由图像 v 的变化 dv 测得），
-        ky 是“基座 Y 方向 mm/px”（由图像 u 的变化 du 测得）；
-        sx/sy 是这两个基座方向的正负号（±1），不是图像 x/y 的符号。
-    返回:
-        dict: kx, ky (mm/px), sx, sy (±1，基座正方向移动时对应像素往正方向走), u0, v0
-    异常:
-        RuntimeError —— 观察位看不到绿色方块 / 像素变化太小
-    """
-    base = observation_pose(args)
-    c0 = motion.verify_observation(mc, base)
-    frame0, det0 = capture_green(cap)
-    if win is not None:
-        win.show(frame0, det0, "calib: base")
-    if det0 is None:
-        raise RuntimeError("观察位看不到绿色方块：把方块放到基准位附近画面中央，检查光照/--base-x/--base-y")
-    u0, v0 = det0["u"], det0["v"]
-    common.log("[粗测] 观察位看到绿色方块 u=%.1f v=%.1f area=%.0f" % (u0, v0, det0["area"]))
-
-    probe = float(args.probe_mm)
-    # +X
-    tgt = pose_at(c0[0] + probe, c0[1], c0[2], args)
-    actual_x = move_to(mc, tgt, args, "粗测+X", mode=1, pos_tol=2.5, horizontal=True)
-    frame_x, detx = capture_green(cap)
-    move_to(mc, pose_at(c0[0], c0[1], c0[2], args), args, "回位", mode=1, pos_tol=2.5, horizontal=True)
-    if win is not None:
-        win.show(frame_x, detx, "calib: +X %.1fmm" % probe)
-    if detx is None:
-        raise RuntimeError("+X 走 %.1f mm 后看不到绿色方块（方块太靠边或移动方向异常）；先把方块放画面中央" % probe)
-    dv = detx["v"] - v0
-    if abs(dv) < 3.0:
-        raise RuntimeError("+X 走 %.1f mm 后图像 v 只变了 %.1f px，检查相机/方块" % (probe, dv))
-    dx_actual = actual_x[0] - c0[0]
-    if dx_actual < 0.5 * probe:
-        raise RuntimeError("X 粗测实际位移不足，取消后续动作")
-    kx = dx_actual / abs(dv)
-    sx = 1.0 if dv > 0 else -1.0
-
-    # +Y
-    tgt = pose_at(c0[0], c0[1] + probe, c0[2], args)
-    actual_y = move_to(mc, tgt, args, "粗测+Y", mode=1, pos_tol=2.5, horizontal=True)
-    frame_y, dety = capture_green(cap)
-    move_to(mc, pose_at(c0[0], c0[1], c0[2], args), args, "回位", mode=1, pos_tol=2.5, horizontal=True)
-    if win is not None:
-        win.show(frame_y, dety, "calib: +Y %.1fmm" % probe)
-    if dety is None:
-        raise RuntimeError("+Y 走 %.1f mm 后看不到绿色方块；先把方块放画面中央" % probe)
-    du = dety["u"] - u0
-    if abs(du) < 3.0:
-        raise RuntimeError("+Y 走 %.1f mm 后图像 u 只变了 %.1f px，检查相机/方块" % (probe, du))
-    dy_actual = actual_y[1] - c0[1]
-    if dy_actual < 0.5 * probe:
-        raise RuntimeError("Y 粗测实际位移不足，取消后续动作")
-    ky = dy_actual / abs(du)
-    sy = 1.0 if du > 0 else -1.0
-
-    common.log("[粗测] kx=%.3f mm/px (基座X方向，由图像v测得；X+ -> v%s)  "
-               "ky=%.3f mm/px (基座Y方向，由图像u测得；Y+ -> u%s)"
-               % (kx, "+" if sx > 0 else "-", ky, "+" if sy > 0 else "-"))
-    ratio = max(kx, ky) / max(min(kx, ky), 1e-6)
-    if ratio > 1.5:
-        common.log("[警告] kx 与 ky 相差 %.2f 倍（正常应接近相等）；步长请加大：--probe-mm 20"
-                   % ratio)
-    return {"kx": kx, "ky": ky, "sx": sx, "sy": sy, "u0": u0, "v0": v0}
+    return vision.calibrate_view(mc, cap, args, win, capture_green)
 
 
 # --------------------------------------------------------------------------
@@ -590,9 +493,10 @@ def align_run(mc, cap, args, scale, cfg, gain, mode, label="对中", win=None):
     gain = float(gain)
     mode = int(mode)
 
-    t0 = time.time()
+    t0 = time.monotonic()
     pose = robot_link.read_coords(mc)
     trace = []
+    stalled = False
     converged = False
     failure_mode = ""
     failure_note = ""
@@ -620,10 +524,10 @@ def align_run(mc, cap, args, scale, cfg, gain, mode, label="对中", win=None):
             else:
                 win.show(frame, det, "mode%d g%.2f it%d err u=%+.1f v=%+.1f px"
                          % (mode, gain, it, det["u"] - tu, det["v"] - tv))
-        t_obs = time.time()
+        t_obs = time.monotonic()
         if det is None:
             failure_mode = FAIL_LOST
-            failure_note = "第 %d 次观测看不到绿色方块" % it
+            failure_note = "第 %d 次观测未取得稳定绿色目标" % it
             iterations = it
             common.log("[%s] 第 %d 次：看不到绿色方块" % (label, it))
             break
@@ -659,12 +563,19 @@ def align_run(mc, cap, args, scale, cfg, gain, mode, label="对中", win=None):
             trace.append(trow)
             converged = True
             iterations = it
-            conv_time_s = time.time() - t0
+            conv_time_s = time.monotonic() - t0
             final = dict(obs)
             common.log("[%s] 收敛：it=%d 误差 (%.2f, %.2f) px = %.2f px (%.2f mm)，"
                        "移动 %d 次，用时 %.2f s"
                        % (label, it, obs["du"], obs["dv"], obs["err_px"], obs["err_mm"],
                           moves, conv_time_s))
+            break
+
+        if stalled:
+            trace.append(trow)
+            iterations = it
+            failure_mode = FAIL_NOT_CONV
+            failure_note = "微调已获到位确认但无明显位移，复拍仍超差，未重复发送"
             break
 
         # 负反馈：图像误差 -> 基座 XY 修正量
@@ -674,9 +585,13 @@ def align_run(mc, cap, args, scale, cfg, gain, mode, label="对中", win=None):
         dy = max(-lim, min(lim, raw_dy))
         clamped = 1 if (abs(raw_dx) > lim + 1e-9 or abs(raw_dy) > lim + 1e-9) else 0
         tgt = pose_at(pose[0] + dx, pose[1] + dy, args.obs_z, args)
-        t_mv = time.time()
-        actual = move_to(mc, tgt, args, label, mode=mode, pos_tol=ALIGN_POS_TOL, horizontal=True)
-        move_s = time.time() - t_mv
+        if it == int(args.align_iters):
+            trace.append(trow)
+            continue  # 保留最终观测，交给 for-else 记录未收敛，不再下发移动
+        t_mv = time.monotonic()
+        actual = move_to(mc, tgt, args, label, mode=mode, pos_tol=ALIGN_POS_TOL, horizontal=True, visual_step=True)
+        stalled = math.dist(actual[:2], pose[:2]) <= motion.MIN_TRAVEL_MM + 1e-6
+        move_s = time.monotonic() - t_mv
         trow.update({
             "cmd_dx": common.fmt_num(dx, 2), "cmd_dy": common.fmt_num(dy, 2),
             "clamped": clamped,
@@ -697,6 +612,8 @@ def align_run(mc, cap, args, scale, cfg, gain, mode, label="对中", win=None):
             "pos_err_mm": common.fmt_num(pos_err, 2),
         })
         trace.append(trow)
+        if getattr(args, "run", None):
+            args.run.checkpoint(trace)
         common.log("[%s] it=%d: 误差 (%+.1f, %+.1f) px = %.1f px -> 步 (%.1f, %.1f) mm%s "
                    "到位误差 %.2f mm，%.2f s"
                    % (label, it, obs["du"], obs["dv"], obs["err_px"], dx, dy,
@@ -789,6 +706,7 @@ def run_one_trial(mc, cap, args, scale, cfg, gain, mode, trial_id, win=None):
             row["failure_mode"] = failure_mode
         if notes:
             row["notes"] = notes
+        args.run.commit(row)
         back_to_obs()
         if win is not None:
             win.pump(cap, "trial %d done  mode%d g%.2f  success=%d"
@@ -801,16 +719,8 @@ def run_one_trial(mc, cap, args, scale, cfg, gain, mode, trial_id, win=None):
     # 1) 视觉对中收敛过程
     res = align_run(mc, cap, args, scale, cfg, gain, mode, label=label, win=win)
 
-    # 2) trace 行逐行落盘（每行都带 trial_id/mode/gain，便于画收敛曲线）
-    for tr in res["trace"]:
-        trow = dict(tr)
-        trow["trial_id"] = trial_id
-        trow["mode"] = int(mode)
-        trow["gain"] = common.fmt_num(gain, 2)
-        try:
-            common.append_row(args.trace_csv, TRACE_FIELDS, trow)
-        except Exception as exc:
-            common.log("[警告] trace 写入失败：%s" % exc)
+    args.run.trace = [dict(t, trial_id=trial_id, mode=int(mode), gain=row["gain"])
+                      for t in res["trace"]]
 
     # 3) 汇总列
     init = res["init"]
@@ -891,6 +801,25 @@ def wait_block_placed(cap, win, label="probe"):
 # 子命令
 # --------------------------------------------------------------------------
 
+def validate(args):
+    if not all(math.isfinite(v) for v in vars(args).values() if isinstance(v, float)):
+        raise ValueError("参数必须是有限数值")
+    if not 1 <= args.speed <= 100 or not 0 <= args.settle < args.move_timeout:
+        raise ValueError("速度或等待参数无效")
+    if not 60.0 <= args.obs_z <= 215.0:
+        raise ValueError("--obs-z=%.1f 不合理（应在 60~215 之间，通常 190）" % args.obs_z)
+    if abs(args.start_dx) > 60.0 or abs(args.start_dy) > 60.0:
+        raise ValueError("起始偏置 |dx|,|dy| 不能超过 60 mm，否则目标可能出视野")
+    if min(args.probe_mm, args.align_tol, args.max_step, args.align_iters) <= 0:
+        raise ValueError("粗测步长、容差、最大步长与迭代次数必须大于 0")
+    if args.cmd == "probe":
+        if args.align_gain <= 0:
+            raise ValueError("对中增益必须大于 0")
+    elif args.cmd == "measure":
+        if args.trials < 1:
+            raise ValueError("--trials 至少为 1")
+
+
 @robot_link.controlled
 def cmd_probe(args, mc):
     """
@@ -903,6 +832,7 @@ def cmd_probe(args, mc):
         退出码（0 正常）
     """
     try:
+        validate(args)
         cfg = common.load_calibration()
         common.log_calibration(cfg)
     except (FileNotFoundError, ValueError) as exc:
@@ -967,6 +897,7 @@ def cmd_measure(args, mc):
         退出码（0 正常）
     """
     try:
+        validate(args)
         cfg = common.load_calibration()
         common.log_calibration(cfg)
     except (FileNotFoundError, ValueError) as exc:
@@ -982,14 +913,8 @@ def cmd_measure(args, mc):
         if m not in (0, 1):
             common.log("[错误] --modes 只能是 0(关节) 或 1(直线)，收到：%d" % m)
             return 1
-    if any(g <= 0.0 for g in gains):
-        common.log("[错误] 增益必须大于 0")
-        return 1
-    if args.obs_z < 60.0 or args.obs_z > 215.0:
-        common.log("[错误] --obs-z=%.1f 不合理（应在 60~215 之间，通常 190）" % args.obs_z)
-        return 1
-    if abs(args.start_dx) > 60.0 or abs(args.start_dy) > 60.0:
-        common.log("[错误] 起始偏置 |dx|,|dy| 不能超过 60 mm，否则目标可能出视野")
+    if any(not math.isfinite(g) or g <= 0.0 for g in gains):
+        common.log("[错误] 增益必须为有限正数")
         return 1
     if abs(args.start_dx) < 1e-9 and abs(args.start_dy) < 1e-9:
         common.log("[警告] --start-dx/--start-dy 都为 0：方块在中心时初始误差很小，"
@@ -1032,9 +957,10 @@ def cmd_measure(args, mc):
                    % (args.start_dx, args.start_dy,
                       args.base_x + args.start_dx, args.base_y + args.start_dy))
 
-        trial_id = common.next_trial_id(args.csv)
         for mode in modes:
             for gain in gains:
+                if not args.run.pending(mode, gain):
+                    continue
                 if not args.yes:
                     prompt = ("mode=%d(%s) gain=%.2f：确认方块仍在画面中心附近、清场，"
                               "按 回车 开始、输入 q 回车 跳过（画面窗口：回车/空格开始、q跳过）："
@@ -1045,10 +971,12 @@ def cmd_measure(args, mc):
                         continue
                     common.log("[开始] mode=%d(%s) gain=%.2f"
                                % (int(mode), MODE_NAMES[int(mode)], float(gain)))
-                for _ in range(int(args.trials)):
+                for k in range(int(args.trials)):
+                    if not args.run.pending(mode, gain, k):
+                        continue
+                    trial_id = args.run.begin(mode, gain, k)
                     row = run_one_trial(mc, cap, args, scale, cfg, gain, mode,
                                         trial_id, win=win)
-                    common.append_row(args.csv, FIELDS, row)
                     done += 1
                     common.log("[%3d/%3d] mode%d gain %.2f  #%d  %s%s  %s"
                                % (done, total, int(mode), float(gain), trial_id,
@@ -1056,11 +984,8 @@ def cmd_measure(args, mc):
                                   " [%s]" % row.get("failure_mode", "")
                                   if int(row["success"]) != 1 else "",
                                   row.get("notes", "")))
-                    trial_id += 1
         common.log("=" * 66)
-        common.log("结束：本次记录 %d 次，数据已保存：%s" % (done, args.csv))
-        common.log("下一步：python3 -u gain_converge.py analyze --csv %s --trace-csv %s"
-                   % (args.csv, args.trace_csv))
+        common.log("结束：本次记录 %d 次，目标路径 %s" % (done, args.csv))
         return 0
     except KeyboardInterrupt:
         common.log("\n[中断] 已停止，已完成 %d 次并写入：%s" % (done, args.csv))
@@ -1445,6 +1370,7 @@ def cmd_analyze(args):
     text = "\n".join(lines)
     common.log(text)
 
+    RESULT_DIR = args.result_dir
     common.ensure_dir(RESULT_DIR)
     out_txt = os.path.join(RESULT_DIR, "gain_converge_report.txt")
     with open(out_txt, "w", encoding="utf-8") as f:
@@ -1487,6 +1413,8 @@ def cmd_analyze(args):
 
     out_png = os.path.join(RESULT_DIR, "gain_converge_curve.png")
     png_ok = save_curve_png(curve, out_png)
+    if curve and not png_ok:
+        raise RuntimeError("收敛图生成失败，请检查结果文件是否被占用")
 
     common.log("[已保存] %s" % out_sum)
     common.log("[已保存] %s" % out_curve)
@@ -1596,17 +1524,18 @@ def build_parser():
     p_measure.add_argument("--trials", type=int, default=DEFAULT_TRIALS,
                            help="每个（mode×增益）次数，默认 %d（主线 5–8）" % DEFAULT_TRIALS)
     p_measure.add_argument("--csv", default=DEFAULT_CSV,
-                           help="试验汇总 CSV 路径，默认 data/gain_converge.csv")
+                           help="试验汇总 CSV 路径，默认 data/runs/批次编号/raw.csv")
     p_measure.add_argument("--trace-csv", default=DEFAULT_TRACE_CSV,
-                           help="迭代轨迹 CSV 路径，默认 data/gain_converge_trace.csv")
+                           help="迭代轨迹 CSV 路径，默认 data/runs/批次编号/trace.csv")
     p_measure.add_argument("--yes", action="store_true", help="不等回车，一口气跑完")
 
     p_analyze = sub.add_parser("analyze", help="统计收敛指标 + 输出收敛曲线数据/图")
     p_analyze.add_argument("--csv", default=DEFAULT_CSV,
-                           help="试验汇总 CSV 路径，默认 data/gain_converge.csv")
+                           help="试验汇总 CSV 路径，默认 data/runs/批次编号/raw.csv")
     p_analyze.add_argument("--trace-csv", default=DEFAULT_TRACE_CSV,
-                           help="迭代轨迹 CSV 路径，默认 data/gain_converge_trace.csv")
+                           help="迭代轨迹 CSV 路径，默认 data/runs/批次编号/trace.csv")
 
+    batch.options(sub)
     return parser
 
 
@@ -1624,9 +1553,9 @@ def main():
     if args.cmd == "probe":
         return cmd_probe(args)
     if args.cmd == "measure":
-        return cmd_measure(args)
-    if args.cmd == "analyze":
-        return cmd_analyze(args)
+        return batch.execute(globals(), "10", args, cmd_measure)
+    if args.cmd in ("export", "analyze"):
+        return batch.execute(globals(), "10", args)
     parser.print_help()
     return 2
 

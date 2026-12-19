@@ -69,7 +69,9 @@ class VirtualBoard:
             self.claw = 100 if args[0] == 0 else 0
         elif code not in (P.CLEAR_ERROR_INFO, P.SET_COLOR):
             return {P.GET_ANGLES: list(self.angles), P.GET_COORDS: list(self.coords),
+                    P.GET_ANGLES_PLAN: list(self.angles), P.GET_COORDS_PLAN: list(self.coords),
                     P.GET_ERROR_INFO: 0, P.IS_MOVING: 0, P.IS_IN_POSITION: self.position,
+                    P.IS_ALL_SERVO_ENABLE: 1, P.IS_FREE_MODE: 0,
                     P.GET_JOINT_MAX_ANGLE: 140, P.GET_JOINT_MIN_ANGLE: -140,
                     P.IS_PAUSED: self.paused, P.GET_FRESH_MODE: self.mode,
                     P.GET_GRIPPER_VALUE: self.claw, P.IS_POWER_ON: 1}[code]

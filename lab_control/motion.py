@@ -5,6 +5,12 @@ import time
 from .robot_link import check_ready, log, motion_state, read_coords, vector
 
 
+# Only for camera-guided sampling. Does not apply to a descent or authorize a grasp.
+VISION_XY_TOL = 4.0
+MICRO_XY_MM = 1.6
+MIN_TRAVEL_MM = 0.2
+
+
 def pose_error(actual, target):
     mm = math.dist(actual[:3], target[:3])
     deg = max(abs((a - b + 180) % 360 - 180) for a, b in zip(actual[3:], target[3:]))
@@ -39,7 +45,7 @@ def verify_observation(mc, target):
     return actual
 
 
-def wait_arrival(mc, target, initial, joints, sent, deadline, settle, pos_tol, ang_tol, label, horizontal=False):
+def wait_arrival(mc, target, initial, joints, sent, deadline, settle, pos_tol, ang_tol, label, horizontal=False, visual_step=False):
     started = time.monotonic()
     next_log = started
     displaced = False
@@ -48,11 +54,19 @@ def wait_arrival(mc, target, initial, joints, sent, deadline, settle, pos_tol, a
     first_read = True
     required_mm, required_deg = pose_error(initial, target)
     require_motion = sent and (required_mm > 0.5 or required_deg > 0.5)
+    correction = horizontal and abs(initial[2] - target[2]) <= 3 and required_deg <= ang_tol
+    if correction:
+        # Small camera corrections are measured again. Still require actual XY travel.
+        require_motion = sent and math.dist(initial[:2], target[:2]) > 0.5
+    micro = (correction and visual_step and sent and
+             math.dist(initial[:2],target[:2]) <= MICRO_XY_MM)
+    if micro:
+        require_motion = True
     stable = []
     last = f"初始位姿 {initial}"
     while time.monotonic() < deadline:
         # Give the controller time to start before polling. An SDK -1 is not a pose.
-        time.sleep(0.20 if sent and first_read else 0.15)
+        time.sleep(0.25 if sent and first_read else 0.18)
         first_read = False
         raw = mc.get_coords()
         if raw is None or (type(raw) is int and raw == -1):
@@ -64,11 +78,15 @@ def wait_arrival(mc, target, initial, joints, sent, deadline, settle, pos_tol, a
             motion_state(mc)
             continue
         actual = vector(raw, "实测位姿")
+        missed = False
         moving = motion_state(mc)
         now = time.monotonic()
         pos, ang = pose_error(actual, target)
         dp, da = pose_error(actual, initial)
-        displaced |= dp > 0.5 or da > 0.5
+        if correction and (micro or math.dist(initial[:2], target[:2]) > .5):
+            displaced |= math.dist(actual[:2], initial[:2]) > MIN_TRAVEL_MM + 1e-6
+        else:
+            displaced |= dp > 0.5 or da > 0.5
         last = f"运动 {moving}，位置误差 {pos:.2f} mm，角度误差 {ang:.2f}°，实测 {actual}"
         if now >= deadline:
             break
@@ -82,7 +100,10 @@ def wait_arrival(mc, target, initial, joints, sent, deadline, settle, pos_tol, a
         if now >= next_log:
             log(f"[{label} {now-started:.1f}s] {last}")
             next_log = now + 1.0
-        if moving or outside or ang > ang_tol or (require_motion and not displaced):
+        # Sub-resolution correction: require explicit controller confirmation and
+        # a fresh image. This exception never applies to descent or grasp motion.
+        stationary_step = micro and not displaced and not moving and xy <= MICRO_XY_MM + .2
+        if moving or outside or ang > ang_tol or (require_motion and not displaced and not stationary_step):
             if sent and not displaced and not plan_logged and now - started >= 0.6:
                 plan = mc.get_angles_plan() if joints else mc.get_coords_plan()
                 log(f"[{label}] 尚未检测到位移，当前规划{'角' if joints else '位姿'} {plan}")
@@ -97,18 +118,26 @@ def wait_arrival(mc, target, initial, joints, sent, deadline, settle, pos_tol, a
             since = now
         stable.append(actual)
         if len(stable) >= 3 and now - since >= settle:
+            if stationary_step:
+                if now - started < 1.0:
+                    continue
+                if mc.is_in_position(target, 1) != 1 or motion_state(mc) or time.monotonic() >= deadline:
+                    raise RuntimeError("视觉微调无可测位移，控制器未确认到位，停止且不重发")
+                log(f"[{label}] 控制器确认微调结束，未测到显著位移，复拍后判定，不重发")
             if joints is not None:
                 measured = vector(mc.get_angles(), "实测关节角")
                 if max(abs(a - b) for a, b in zip(measured, joints)) > 3.0:
                     raise RuntimeError(f"关节回读与逆解不一致：{measured}")
                 if motion_state(mc) or time.monotonic() >= deadline:
                     break
+            if horizontal and xy > 1.5:
+                log(f"[测量提示] 水平残差 {xy:.2f} mm，采用实测位置并重新拍摄")
             log(f"[{label}已到位] 连续 {len(stable)} 次停稳。{last}")
             return actual
     raise RuntimeError(f"未在超时前确认到位，已取消后续动作。{last}")
 
 
-def move_coords(mc, target, speed, mode, timeout, pos_tol, ang_tol, settle, label, *, observation=False, horizontal=False):
+def move_coords(mc, target, speed, mode, timeout, pos_tol, ang_tol, settle, label, *, observation=False, horizontal=False, visual_step=False):
     target = vector(target, "目标位姿")
     if (mode not in (0, 1) or not 1 <= speed <= 100 or
             not math.isfinite(timeout) or not math.isfinite(settle) or not 0 <= settle < timeout):
@@ -118,7 +147,9 @@ def move_coords(mc, target, speed, mode, timeout, pos_tol, ang_tol, settle, labe
     initial = read_coords(mc)
     pos, ang = pose_error(initial, target)
     # Even a 1 mm deliberate trial offset matters. Only skip an already reached observation.
-    sent = mode != 0 or not observation or pos > pos_tol or ang > ang_tol
+    sent = not observation or pos > pos_tol or ang > ang_tol
+    if observation and horizontal:
+        sent = math.dist(initial[:2], target[:2]) > pos_tol or abs(initial[2]-target[2]) > 3.0 or ang > ang_tol
     joints = observation_angles(mc, target) if sent and mode == 0 else None
     if sent:
         if mc.get_fresh_mode() != 0 or motion_state(mc) or time.monotonic() >= deadline:
@@ -130,14 +161,14 @@ def move_coords(mc, target, speed, mode, timeout, pos_tol, ang_tol, settle, labe
         log(f"[{label}] 控制器已应答，等待实测到位")
     else:
         log(f"[{label}] 已在容差内，仅验证停稳")
-    return wait_arrival(mc, target, initial, joints, sent, deadline, settle, pos_tol, ang_tol, label, horizontal)
+    return wait_arrival(mc, target, initial, joints, sent, deadline, settle, pos_tol, ang_tol, label, horizontal, visual_step)
 
 
-def move_to(mc, target, args, label, mode=1, pos_tol=5.0, ang_tol=3.0, *, observation=False, horizontal=False):
+def move_to(mc, target, args, label, mode=1, pos_tol=5.0, ang_tol=3.0, *, observation=False, horizontal=False, visual_step=False):
     """Return only a measured, settled pose. Never switch paths on a fault."""
     try:
         return move_coords(mc, target, args.speed, mode, getattr(args, "move_timeout", 25.0),
                            pos_tol, ang_tol, getattr(args, "settle", 0.4), label, observation=observation,
-                           horizontal=horizontal)
+                           horizontal=horizontal, visual_step=visual_step)
     except Exception as exc:
         raise RuntimeError(f"[{label}] {exc}") from exc

@@ -61,8 +61,14 @@ myCobot 280 M5 手眼标定 —— 键盘交互式数据采集
 import argparse
 import json
 import os
+from pathlib import Path
 import sys
 import time
+
+_ROOT = str(Path(__file__).resolve().parents[2])
+if _ROOT not in sys.path:
+    sys.path.append(_ROOT)
+from demo_arrival import check_servos, check_state, enable_serial_timeouts, stop_robot
 
 import cv2
 
@@ -112,31 +118,35 @@ def log(msg):
 
 def connect_robot(port, baud):
     """
-    连接机械臂、清空残留动作与错误码，并切到刷新模式。
-
-    输入:
-        port : 串口设备节点，如 /dev/ttyACM0
-        baud : 波特率，M5 固定 115200
-    输出:
-        MyCobot280 实例
-    异常:
-        RuntimeError: get_angles 拿不到 6 个数（通信不通）
-    说明:
-        点动场景不能每条指令前 stop()，否则动作会被打断成一顿一顿；
-        set_fresh_mode(1) 让新指令直接顶掉未执行的旧指令，队列自然不堆积。
+    连接机械臂、先确认通信与状态，再按需切到刷新模式（不盲目 stop/清错）。
     """
     mc = MyCobot280(port, baud)
-    time.sleep(0.5)
-
-    mc.stop()
-    mc.set_fresh_mode(1)
-    mc.clear_error_information()
+    enable_serial_timeouts(mc)
+    time.sleep(0.3)
 
     angles = read_angles(mc)
     if angles is None:
+        mc.close()
         raise RuntimeError(
             "机械臂通信失败：{0} 无有效应答。检查 Atom:ok / 电源 / "
             "dialout 权限 / 串口是否被 ROS 占用".format(port))
+
+    try:
+        if check_state(mc):
+            raise RuntimeError("机械臂仍在运动，未启动点动")
+        check_servos(mc)
+        mode = mc.get_fresh_mode()
+        if mode != 1:
+            ack = mc.set_fresh_mode(1)
+            if ack not in (1, None):
+                raise RuntimeError(f"切换刷新模式失败，应答 {ack}")
+            time.sleep(0.35)
+            mode = mc.get_fresh_mode()
+        if mode != 1 or check_state(mc):
+            raise RuntimeError(f"无法确认刷新模式（当前 {mode}）或静止状态")
+    except BaseException:
+        mc.close()
+        raise
 
     log("[OK] 机械臂已连接，当前角度: {0}".format(angles))
     log("[OK] 错误码: {0}".format(mc.get_error_information()))
@@ -288,7 +298,16 @@ class Jogger:
         if not force and now - self._last_send < cfg.JOG_MIN_INTERVAL:
             return False
 
-        self.mc.send_angles([round(v, 2) for v in self.target], self.speed)
+        try:
+            ack = self.mc.send_angles([round(v, 2) for v in self.target], self.speed)
+            if ack != 1:
+                self.note = "send ack={0}".format(ack)
+                log("[警告] 下发关节角未获确认（应答 {0}）".format(ack))
+        except Exception as exc:
+            self._pending = False
+            self.note = "send fail: {0}".format(exc)
+            log("[警告] 下发关节角失败：{0}".format(exc))
+            return False
         self._last_send = now
         self._pending = False
         return True
@@ -313,6 +332,7 @@ def open_camera(index):
         cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_V4L2)
     cap = cv2.VideoCapture(index, backend)
     if not cap.isOpened():
+        cap.release()
         raise RuntimeError("打不开相机 {0}".format(index))
 
     if sys.platform != "darwin":
@@ -321,12 +341,18 @@ def open_camera(index):
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, cfg.CALIB_HEIGHT)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-    # 丢掉前 10 帧，等自动曝光/白平衡稳定
+    # 丢掉前 10 帧，等自动曝光/白平衡稳定；用真实帧尺寸核对内参分辨率。
+    frame = None
     for _ in range(10):
-        cap.read()
+        ok, f = cap.read()
+        if ok and f is not None:
+            frame = f
+        time.sleep(0.03)
+    if frame is None:
+        cap.release()
+        raise RuntimeError("相机 {0} 已打开但读不到画面（可能被占用或驱动异常）".format(index))
 
-    real_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    real_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    real_h, real_w = frame.shape[:2]
     log("[OK] 相机已打开，实际分辨率: {0}x{1}".format(real_w, real_h))
 
     # 分辨率必须和内参标定时完全一致，否则 K 里的 cx/cy 全部偏移
@@ -394,7 +420,7 @@ def write_coords(samples):
     输出:
         无
     """
-    with open(cfg.COORDS_JSON, "w") as f:
+    with open(cfg.COORDS_JSON, "w", encoding="utf-8") as f:
         json.dump(samples, f, indent=2)
 
 
@@ -409,7 +435,7 @@ def load_samples():
         return []
 
     try:
-        with open(cfg.COORDS_JSON) as f:
+        with open(cfg.COORDS_JSON, "r", encoding="utf-8") as f:
             data = json.load(f)
     except Exception:
         log("[警告] coords.json 读取失败，按空目录处理")
@@ -616,14 +642,21 @@ def main():
     cfg.MIN_TAG_EDGE_GOOD_PX = args.edge_good
 
     mc = connect_robot(args.port, args.baud)
-    angles = read_angles(mc)
-    if angles is None:
-        raise RuntimeError("读取初始角度失败")
+    cap = None
+    try:
+        angles = read_angles(mc)
+        if angles is None:
+            raise RuntimeError("读取初始角度失败")
 
-    jogger = Jogger(mc, angles, args.step, args.speed)
-    cap = open_camera(args.cam)
-    detect = tagdetect.make_detector(args.backend)
-    tag_points = cfg.aprilgrid_object_points()
+        jogger = Jogger(mc, angles, args.step, args.speed)
+        cap = open_camera(args.cam)
+        detect = tagdetect.make_detector(args.backend)
+        tag_points = cfg.aprilgrid_object_points()
+    except BaseException:
+        if cap is not None:
+            cap.release()
+        mc.close()
+        raise
 
     samples = load_samples()
     n_img = len([p for p in os.listdir(cfg.DATA_DIR)
@@ -742,7 +775,7 @@ def main():
         cap.release()
         cv2.destroyAllWindows()
         try:
-            mc.stop()
+            stop_robot(mc)
         except Exception:
             pass
         if samples:
@@ -753,6 +786,7 @@ def main():
             log("[退出] 错误码: {0}".format(mc.get_error_information()))
         except Exception:
             pass
+        mc.close()
         log("下一步用C++工程apriltag_handeye进行标定")
 
 

@@ -23,7 +23,7 @@ from pathlib import Path
 _ROOT = str(Path(__file__).resolve().parents[1])
 if _ROOT not in sys.path:
     sys.path.append(_ROOT)
-from demo_arrival import prepare_demo, wait_arrival, validate_pose
+from demo_arrival import prepare_demo, send_checked, wait_arrival, validate_pose
 
 from pymycobot import MyCobot280
 import time
@@ -101,8 +101,9 @@ def go_home(mc, speed=SPEED):
     """
     print("归零中...", flush=True)
 
-    mc.send_angles([0]*6, speed)
-    wait_arrival(mc, [0]*6)
+    target = [0] * 6
+    initial = send_checked(mc, "归零", target, mc.send_angles, target, speed)
+    wait_arrival(mc, target, initial=initial)
 
 
 def move_to_coords(mc, target, speed=SPEED, mode=0):
@@ -119,8 +120,8 @@ def move_to_coords(mc, target, speed=SPEED, mode=0):
         无
     """
     target = validate_pose(target)
-    mc.send_coords(target, speed, mode)
-    actual = wait_arrival(mc, target, coords=True)
+    initial = send_checked(mc, f"坐标移动(mode={mode})", target, mc.send_coords, target, speed, mode, coords=True)
+    actual = wait_arrival(mc, target, coords=True, initial=initial)
     print("到达:", actual, " mode:", mode, flush=True)
 
 
@@ -137,26 +138,31 @@ def main():
 
     # 1) 连接并验证通信
     mc = connect()
-    verify_communication(mc)
-    prepare_demo(mc)
+    try:
+        verify_communication(mc)
+        prepare_demo(mc)
 
-    # 2) 归零
-    go_home(mc)
+        # 2) 归零
+        go_home(mc)
 
-    # 3) 记录归零后的起点坐标
-    start_coords = print_position(mc, "起点坐标")
+        # 3) 记录归零后的起点坐标
+        start_coords = print_position(mc, "起点坐标")
 
-    # 4) Z 轴下降（归零后 Z≈420，离上限 434 只剩 14mm，只能往下走）
-    down_coords = list(start_coords)
-    down_coords[2] = round(down_coords[2] - 150, 2)
-    print("下降到:", down_coords, flush=True)
-    move_to_coords(mc, down_coords, SPEED, 0)
+        # 4) Z 轴下降（归零后 Z≈420，离上限 434 只剩 14mm，只能往下走）
+        down_coords = list(start_coords)
+        down_coords[2] = round(down_coords[2] - 150, 2)
+        if down_coords[2] < 60:
+            raise RuntimeError(f"目标高度 Z={down_coords[2]} mm 过低（安全下限 60 mm），取消下降")
+        print("下降到:", down_coords, flush=True)
+        move_to_coords(mc, down_coords, SPEED, 0)
 
-    # 5) 回到起点
-    print("返回起点", flush=True)
-    move_to_coords(mc, start_coords, SPEED, 0)
+        # 5) 回到起点
+        print("返回起点", flush=True)
+        move_to_coords(mc, start_coords, SPEED, 0)
 
-    print("完成", flush=True)
+        print("完成", flush=True)
+    finally:
+        mc.close()
 
 
 if __name__ == "__main__":
