@@ -28,6 +28,8 @@ On a Mac, check **Apple menu → About This Mac**. Choose arm64 for an Apple M-s
 
 ## Experiment map
 
+**Experiment 09 in v1.0.1** moves to the observation pose first. After confirming a stable end-effector position, it opens the camera and waits for you to confirm the block placement. Choose the second operation, **偏移抓取实验**, for a full grasp trial. The first operation only tests alignment and the empty gripper. The [09 update guide](docs/update-09.md) explains how to keep existing calibration and trial data.
+
 | Group | Experiment | What to look for |
 |---|---|---|
 | 01 | Diagnostics and homing | Read six joint angles or deliberately command a return to zero. |

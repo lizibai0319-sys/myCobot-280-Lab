@@ -101,7 +101,7 @@ def connect_robot(port, baud=BAUD, retries=3):
     异常:
         RuntimeError —— 读不到 6 个关节角，说明通信不通
     说明:
-        这里才 import pymycobot：只跑 probe / analyze 时不需要装它、也不需要连机械臂。
+        仅离线 analyze 不需要导入 pymycobot 或连接机械臂。
     """
     from pymycobot import MyCobot280
 
@@ -124,55 +124,26 @@ def connect_robot(port, baud=BAUD, retries=3):
     )
 
 
+def motion_state(mc):
+    """状态异常立即中止，不能把通信失败当成已停稳。"""
+    power, paused = mc.is_power_on(), mc.is_paused()
+    moving, error = mc.is_moving(), mc.get_error_information()
+    if power != 1 or paused != 0 or moving not in (0, 1) or error != 0:
+        raise RuntimeError(f"上电 {power}，暂停 {paused}，运动 {moving}，错误码 {error}。请检查控制器")
+    return moving
+
+
 def prepare_robot(mc):
-    """
-    清空上次残留动作与错误码，并切到"刷新模式"。
-
-    参数:
-        mc —— MyCobot280 实例
-    返回:
-        无
-    说明:
-        stop() 停掉未走完的动作；set_fresh_mode(1) 只执行最新指令，队列不堆积；
-        clear_error_information() 清零错误码，保证后面读到的是本次动作的错误。
-    """
-    try:
-        mc.stop()
-        time.sleep(0.3)
-    except Exception:
-        pass
-    try:
+    """GUI/菜单已处理残留暂停和错误；这里不重复 stop 或清错。"""
+    if motion_state(mc):
+        raise RuntimeError("机械臂仍在运动，未启动 09")
+    fresh = mc.get_fresh_mode()
+    if fresh == 0:
         mc.set_fresh_mode(1)
-    except Exception:
-        pass
-    try:
-        mc.clear_error_information()
-    except Exception:
-        pass
-
-
-def wait_until_still(mc, timeout=5.0):
-    """
-    等待机械臂停止运动。
-
-    参数:
-        mc      —— MyCobot280 实例
-        timeout —— 最长等待秒数
-    返回:
-        True 表示已停稳（固件不支持或读数异常也返回 True，避免空等）
-    """
-    start = time.time()
-    while time.time() - start < timeout:
-        try:
-            moving = mc.is_moving()
-        except Exception:
-            return True
-        if moving == 0:
-            return True
-        if moving == -1:
-            return True
-        time.sleep(0.05)
-    return False
+        time.sleep(0.3)
+        fresh = mc.get_fresh_mode()
+    if fresh != 1:
+        raise RuntimeError(f"刷新模式回读异常 {fresh}")
 
 
 def angle_diff(a, b):
@@ -215,58 +186,67 @@ def read_coords(mc, retries=3):
         RuntimeError —— 连续读不到合法坐标
     """
     last = None
-    for _ in range(retries):
+    for attempt in range(retries):
         try:
             coords = mc.get_coords()
         except Exception:
             coords = None
         last = coords
         if (isinstance(coords, list) and len(coords) == 6
-                and all(isinstance(v, (int, float)) for v in coords)):
+                and all(type(v) in (int, float) and math.isfinite(v) for v in coords)):
             return [float(v) for v in coords]
-        time.sleep(0.2)
+        if attempt + 1 < retries:
+            time.sleep(0.08)
     raise RuntimeError("读取末端坐标失败，最后返回值：%r" % (last,))
 
 
-def move_coords(mc, target, speed=30, mode=1, timeout=15.0,
-                pos_tol=5.0, ang_tol=3.0):
-    """
-    阻塞式移动到目标坐标，等停稳后回读坐标判断是否真的到位。
-
-    参数:
-        mc      —— MyCobot280 实例
-        target  —— [x, y, z, rx, ry, rz]，mm / 度
-        speed   —— 速度 1~100
-        mode    —— 0 关节运动；1 直线运动（本实验默认 1，水平移动时高度不变）
-        timeout —— 到位超时（秒）
-        pos_tol —— 位置误差容限（mm）
-        ang_tol —— 姿态误差容限（度）
-    返回:
-        1 = 到位；0 = 未到位、超时或通信异常
-    说明:
-        pymycobot 4.0.8 的 sync_send_coords 不管有没有到位都返回 1，
-        不能拿它的返回值判断，所以这里回读坐标自己比。
-    """
-    try:
-        mc.clear_error_information()
-    except Exception:
-        pass
-    coords = [float(v) for v in target]
-    try:
-        try:
-            mc.sync_send_coords(coords, int(speed), int(mode), timeout=timeout)
-        except TypeError:
-            # 个别旧版绑定不接受 timeout 关键字
-            mc.sync_send_coords(coords, int(speed), int(mode))
-    except Exception:
-        return 0
-    wait_until_still(mc, timeout=timeout)
-    try:
+def move_coords(mc, target, speed, mode, timeout, pos_tol, ang_tol, settle, label):
+    """每段最多发一次。以实际末端位姿和连续静止回读为准，失败由任务中止并停止。"""
+    if (len(target) != 6 or not all(math.isfinite(v) for v in target)
+            or not math.isfinite(timeout) or not math.isfinite(settle)
+            or settle < 0 or timeout <= settle):
+        raise RuntimeError("位姿或等待参数无效")
+    started = time.monotonic()
+    deadline = started + timeout
+    log(f"[{label}] 目标 {target}，速度 {speed}，模式 {mode}")
+    current = read_coords(mc)
+    if motion_state(mc) or time.monotonic() >= deadline:
+        raise RuntimeError("无法确认启动前静止，未发送目标")
+    pos, ang = pose_error(current, target)
+    # 关节模式仅用于观察位。已在观察位时仍需核实停稳，但不重复求解。
+    if mode == 0 and pos <= pos_tol and ang <= ang_tol:
+        log(f"[{label}] 当前位姿在容差内，仅复核停稳")
+    else:
+        # 4.0.8 同步接口只等固件到位标志，超时也返回 1。异步写入不会因应答慢而重发。
+        mc.send_coords(list(target), int(speed), int(mode), _async=True)
+    stable = []
+    stable_since = None
+    next_log = started
+    last = f"初始位姿 {current}"
+    while time.monotonic() < deadline:
+        time.sleep(0.10)
         actual = read_coords(mc)
-    except Exception:
-        return 0
-    pos_err, ang_err = pose_error(actual, coords)
-    return 1 if (pos_err <= pos_tol and ang_err <= ang_tol) else 0
+        moving = motion_state(mc)
+        now = time.monotonic()
+        pos, ang = pose_error(actual, target)
+        last = f"运动 {moving}，位置误差 {pos:.2f} mm，角度误差 {ang:.2f}°，实测 {actual}"
+        if now >= deadline:
+            break
+        if now >= next_log:
+            log(f"[{label} {now-started:.1f}s] {last}")
+            next_log = now + 1.0
+        if moving or pos > pos_tol or ang > ang_tol:
+            stable.clear()
+            continue
+        if any(dp > 0.5 or da > 0.5 for dp, da in (pose_error(actual, p) for p in stable)):
+            stable.clear()
+        if not stable:
+            stable_since = now
+        stable.append(actual)
+        if len(stable) >= 3 and now - stable_since >= settle:
+            log(f"[{label}已到位] 用时 {now-started:.2f}s，连续 {len(stable)} 次停稳。{last}")
+            return actual
+    raise RuntimeError(f"{timeout:g}s 内未确认到位，已取消后续动作。{last}")
 
 
 # --------------------------------------------------------------------------
@@ -287,7 +267,7 @@ def open_camera(index=0, width=CAM_W, height=CAM_H):
         RuntimeError —— 打不开或出不了图
     说明:
         macOS 用 AVFoundation、Windows 用 DirectShow、Linux 用 V4L2，避免默认后端卡住；
-        统一用 MJPG + 640x480（与标定用的内参分辨率一致）。
+        要求 640x480（与标定用的内参分辨率一致），Mac 不强制 MJPG。
     """
     if sys.platform == "darwin":
         backend = cv2.CAP_AVFOUNDATION
@@ -322,7 +302,8 @@ def open_camera(index=0, width=CAM_W, height=CAM_H):
 
     h, w = frame.shape[:2]
     if (w, h) != (width, height):
-        log("[警告] 相机实际分辨率 %dx%d，与期望 %dx%d 不同（会影响像素与毫米的换算）"
+        cap.release()
+        raise RuntimeError("相机实际分辨率 %dx%d，与期望 %dx%d 不同（会影响像素与毫米的换算）"
             % (w, h, width, height))
     return cap
 
