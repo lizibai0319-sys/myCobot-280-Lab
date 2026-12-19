@@ -56,7 +56,8 @@ def assets(arch):
 def sources():
     tracked = subprocess.check_output(["git","ls-files","-z"],cwd=ROOT).decode("utf-8")
     paths = {p for p in tracked.split("\0") if p[:2].isdigit()}
-    paths.update(("03_仅机械臂_进阶/motion_checks.py", "demo_arrival.py", "START.command",
+    paths.update(("09_传得稳_偏移/robot_link.py", "09_传得稳_偏移/motion09.py", "09_传得稳_偏移/grip09.py",
+        "03_仅机械臂_进阶/motion_checks.py", "demo_arrival.py", "START.command",
                   "MENU.command", "CHECK.command", "macos/run.sh"))
     for name in sorted(paths):
         if any(part in name for part in ("Zone.Identifier", "__pycache__", "portable_data/", "/build/")):

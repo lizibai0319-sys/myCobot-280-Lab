@@ -86,6 +86,8 @@ python3 -u scale_k.py analyze                         # 读 data/scale_k.csv 出
 
 # ========== 09 传得稳：视觉偏移 0/1/3/5 mm 对抓取成功率 ==========
 cd ../09_传得稳_偏移
+python3 -u offset_place.py inspect            # 只读诊断与试算
+python3 -u offset_place.py observe            # 实机会动，只到观察位，夹爪保持原状
 
 python3 -u offset_place.py probe                      # 自检（不抓取、不下降）；先放好绿色方块再回车
 python3 -u offset_place.py measure --offsets 0 --trials 8              # 预实验：只做 0 偏移基线

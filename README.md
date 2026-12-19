@@ -28,7 +28,9 @@ On a Mac, check **Apple menu → About This Mac**. Choose arm64 for an Apple M-s
 
 ## Experiment map
 
-**Experiment 09 in v1.0.1** moves to the observation pose first. After confirming a stable end-effector position, it opens the camera and waits for you to confirm the block placement. Choose the second operation, **偏移抓取实验**, for a full grasp trial. The first operation only tests alignment and the empty gripper. The [09 update guide](docs/update-09.md) explains how to keep existing calibration and trial data.
+**Experiment 09 in v1.0.1** has two diagnostic options. **只读诊断与试算** reads the controller state and checks the observation pose without moving. **只到观察位** moves only the arm, with no camera or gripper commands. **偏移抓取实验** starts a full trial after the observation pose has been verified. Its defaults are speed 10, one trial and zero offset. The [update guide](docs/update-09.md) explains how to keep calibration and trial data.
+
+A controller can acknowledge a motion command while the measured pose stays unchanged. In that case 09 requests a stop after three seconds without resending the target. Physical motion on the affected controller remains unverified.
 
 | Group | Experiment | What to look for |
 |---|---|---|
@@ -77,6 +79,8 @@ For development, clone the repository with Git. Run the following commands from 
 
 ```powershell
 .\runtime\python.exe -B -X utf8 windows\simulate.py
+.\runtime\python.exe -B -X utf8 tests\test_09.py
+.\runtime\python.exe -B -X utf8 tests\test_09_worker.py
 .\runtime\python.exe -B -X utf8 windows\package.py
 .\runtime\python.exe -B -X utf8 windows\test_release.py
 ```

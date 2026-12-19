@@ -132,6 +132,9 @@ def run_task(key, args):
     if group >= "08":
         modes = {"1": "probe", "2": "measure", "3": "analyze"}
         print("1  检测演示     2  正式采集     3  离线分析")
+        if group == "09":
+            print("4  只读诊断与试算     5  只到观察位（实机会动）")
+            modes.update({"4": "inspect", "5": "observe"})
         if group == "11":
             print("4  手动点动抓取")
             modes["4"] = "manual"
@@ -142,11 +145,13 @@ def run_task(key, args):
             mode = input("选择模式（回车返回）> ").strip()
             if mode not in modes:
                 return 0
-            args = [modes[mode]] + (["--move"] if mode == "5" else [])
+            args = [modes[mode]] + (["--move"] if mode == "5" and group == "08" else [])
         if args[0] not in modes.values() and args[0] not in ("-h", "--help"):
             raise ValueError("请选择 probe、measure、analyze 或支持的 manual 模式。")
         if args[0] == "analyze" or "-h" in args or "--help" in args:
             devices = ""
+        elif group == "09" and args[0] in ("inspect", "observe"):
+            devices = "S" if args[0] == "inspect" else "R"
         elif group == "08" and args[0] == "probe" and set(args[1:]) <= {"--mask"}:
             devices = "C"
     elif args:
@@ -170,7 +175,7 @@ def run_task(key, args):
         if input("输入 YES 继续，其余输入取消 > ").strip() != "YES":
             return 0
         from task_worker import recover
-        recover(env["MYCOBOT_PORT"])
+        recover(env["MYCOBOT_PORT"], automatic=True)
     if key == "1" and input("确认该串口连接的是 myCobot，回车读取角度，输入 Q 取消 > ").strip():
         return 0
 

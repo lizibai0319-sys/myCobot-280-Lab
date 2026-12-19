@@ -60,3 +60,9 @@ Back up your captures, results and configuration files before installing an upda
 - **Wrong architecture** — Use the x86_64 archive on Intel Macs. On an M-series Mac, start the arm64 package directly from Finder. Keep each build in a separate directory.
 
 The archive, native library architectures and dependency set were checked on the build host. Native launch, camera permissions and USB communication on Apple silicon hardware remain unverified.
+
+## Experiment 09 startup
+
+Select **只读诊断与试算** for a read-only report and inverse kinematics check. It requires only the robot serial connection. **只到观察位** moves the arm to the observation pose without using a camera or gripper. From home, expect the arm to bend and the wrist to rotate substantially. Check the entire path and cable slack before confirming. Keep the gripper empty and a physical cutoff accessible.
+
+**偏移抓取实验** starts a full trial. Defaults are speed 10, one trial and zero offset. Verify the actual grasp height first. After the arm settles, check the preview and confirm the block placement before gripper calibration. If the controller acknowledges a command but the arm stays still, the program requests a stop after three seconds. Do not repeatedly retry. Keep the log showing the planned and measured positions for troubleshooting.

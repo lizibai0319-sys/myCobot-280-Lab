@@ -1,22 +1,24 @@
 # Experiment 09 update · v1.0.1
 
-For a fresh install, use the full ZIP for your platform. Existing **v1.0.0** installations on Mac and Windows can use the small **myCobot-09-update-v1.0.1.zip** from [the release](https://github.com/lizibai0319-sys/myCobot-280-Lab/releases/tag/v1.0.1).
+For new installations, download the full ZIP for your platform. For **v1.0.0**, use [myCobot-09-update-v1.0.1.zip](https://github.com/lizibai0319-sys/myCobot-280-Lab/releases/download/v1.0.1/myCobot-09-update-v1.0.1.zip). The update contains Python code and this guide. It contains no calibration, images or trial data.
 
-1. End the current task and close the console. Keep a backup of your original 09 folder.
-2. Extract the update ZIP. Copy only **common.py** and **offset_place.py** into the existing **09_传得稳_偏移** folder alongside **calibration.json**. Replace both scripts together. Leave all other folders and configuration files in place.
-3. Restart the console. Check the camera in 05. Confirm an empty adaptive gripper is attached and that the entire path is clear before accepting any move.
-4. Choose 09. **对中与空夹测试** checks alignment only. **偏移抓取实验** runs complete grasp trials. Check the actual grasp height before trying one trial at offset 0.
+1. End any task, close the console and back up your installation.
+2. Extract the patch. Copy **all five .py files** from its **09_传得稳_偏移** folder into your existing folder of the same name.
+3. Copy the three .py files in **ui** into **windows** on Windows or **console** on Mac. Replace matching files only. Do not replace entire folders.
+4. Restart the console. In 09, choose **只读诊断与试算** to inspect power, pause, servo state, planned and measured values, joint limits and the observation solution. This check does not clear faults, resume or move the arm. If your USB serial port is missing, check the controller display and the base USB data connection first.
 
-The first motion targets the observation pose, by default XYZ (220, 0, 190) mm and RPY (180, 0, 45) degrees in joint mode. Watch for **观察位已到位**. Only then does the camera open. With the green block visible and the workspace clear, choose **继续**. The gripper will open, close and reopen for calibration. The arm then probes X and Y. Follow the object and offset prompts before grasping.
+**只到观察位** moves only the arm. Before confirming, secure the base, empty the gripper, check the full path and cable slack, stay outside the working area and keep a physical cutoff in reach. From home the arm bends forward and the wrist rotates substantially. The default target is XYZ (220, 0, 190) mm and RPY (180, 0, 45) degrees. The controller is set to interpolation mode. Check the measured pose and the **观察位已到位** log.
 
-If the controller reports a fault, positioning fails or the task is interrupted, automatic motion stops. The program does not send a return move or open the gripper during fault cleanup. Check the physical setup before restarting. Esc requests a software stop. Keep a physical cutoff within reach.
+**偏移抓取实验** runs a complete trial. Verify your table, camera calibration and grasp height first. Defaults are speed 10, one trial and zero offset. The camera opens after the arm settles. Confirm the green block from outside the workspace. The gripper opens, closes and reopens for calibration before the X/Y probes. Follow the object and offset prompts. **对中与空夹测试** checks alignment without descending to grasp.
+
+If a command is acknowledged but the pose does not change, the program requests a stop after three seconds. Save the log. A communication or motion fault aborts the batch without an automatic return or release. Esc requests a software stop. This update has passed offline tests. Physical operation on the affected controller remains unverified.
 
 ## 中文更新方法
 
-1. 结束任务并关闭控制台。备份原 09 文件夹，解压小补丁。
-2. 只把 **common.py** 和 **offset_place.py** 一起复制到现有的 **09_传得稳_偏移** 文件夹，替换同名文件。不要替换整个文件夹，也不要改动 calibration.json、data 或 result。无需管理员权限。
-3. 重启控制台，用 05 确认末端相机。先确认自适应夹爪空载，清空整个运动范围，人在范围外并能随时断电。
-4. 选 09 的 **偏移抓取实验** 进行完整抓取。先核对实际抓取高度，建议先选偏移组 0、每组次数 1。「对中与空夹测试」不会下降抓取。
-5. 确认后先到观察位，默认位置 (220, 0, 190) mm，姿态 (180, 0, 45)°。看到「观察位已到位」后相机才启动。按提示放好方块，手离开工作区后再点「继续」。空夹标定和 X、Y 粗测后，还需按提示确认物体和偏移。
+1. 结束任务，关闭控制台，备份原安装目录。解压小补丁。
+2. 把补丁 **09_传得稳_偏移** 内的 **5 个 .py 文件** 全部复制到原同名目录。把 **ui** 内的 **3 个 .py 文件** 全部复制到 Windows 版的 **windows** 或 Mac 版的 **console**。只替换同名文件，保留原文件夹、标定和数据。
+3. 重启控制台，在 09 选「只读诊断与试算」。此项不清错、不解除暂停、不运动。若找不到 USB 串口，先核实底座显示和 USB 数据连接。
+4. 「只到观察位」会驱动六轴，不操作相机和夹爪。确认底座固定、夹爪空载、线缆和整段路径无干涉，人在活动范围外且随时能断电。从零位出发，大臂会向前弯、腕部会明显转动。默认位置 (220, 0, 190) mm，姿态 (180, 0, 45)°。程序会切到插补模式。请核对「观察位已到位」和实测值。
+5. 完整抓取选「偏移抓取实验」，默认速度参数 10、零偏移、一次。先核实相机、标定、桌面和抓取高度。机械臂停稳后开相机，确认绿色方块和工作区后再点「继续」。随后进行空夹标定、X/Y 粗测、物体和偏移确认、对中、抓取、提升、放回。「对中与空夹测试」不下降抓取。
 
-位置超时、控制器异常或中断时停止，不自动张爪或返回观察位。若仍握着物体，请先检查现场。Esc 是软件停止请求，通信失效时使用现场急停或断电。
+若控制器应答后 3 秒仍无实测位移，程序会请求停止。请保留日志，避免连续重试。通信或运动异常时不自动开爪或返回。Esc 是软件停止请求。已通过离线测试，尚未在故障实机上验证恢复运动。

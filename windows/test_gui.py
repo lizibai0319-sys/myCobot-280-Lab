@@ -36,7 +36,21 @@ def test_recovery():
         assert r.resume.call_count==int(case in ("paused","clear_error"))
         assert r.clear_error_information.called==(case in ("clear_error","fault"))
         assert r.stop.called==(case in ("paused","clear_error","stop_clears","bad_stop","drift","cancel","fault"))
-    print("PASS   解除暂停与清错 10 种模拟状态")
+    for error in (1, 16, 19, 255):
+        robot = Mock()
+        robot.is_power_on.return_value = 1
+        robot.is_moving.return_value = robot.is_paused.return_value = 0
+        robot.get_angles.return_value = [0]*6
+        robot.get_error_information.return_value = error
+        try:
+            worker.clear_pause(robot, quiet=True)
+        except RuntimeError as exc:
+            assert "禁止自动清错" in str(exc)
+        else:
+            raise AssertionError("unsafe auto-recovery")
+        robot.clear_error_information.assert_not_called()
+        robot.resume.assert_not_called()
+    print("PASS   解除暂停与清错 10 种模拟状态，拒绝自动清除限位、碰撞与未知错误")
 
     from pymycobot import MyCobot280
     from pymycobot.common import ProtocolCode as P
@@ -127,7 +141,7 @@ def main():
             if a.moving:
                 ui.start()
                 assert ui.process is None
-        print("PASS   31 个操作与参数，实机确认取消",flush=True)
+        print(f"PASS   {len(ACTIONS)} 个操作与参数，实机确认取消",flush=True)
         for i,a in enumerate(ACTIONS):
             if a.group>"06" and a.command!="sample":
                 continue

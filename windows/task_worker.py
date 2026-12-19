@@ -185,6 +185,8 @@ def install_bridge(action):
             raise RuntimeError("此操作不使用串口")
         check_stop()
         init(robot, *args, **kwargs)
+        if action.group == "09":
+            robot.check_cancelled = check_stop
         if action.moving:
             check_stop()
             clear_pause(robot, quiet=True)
@@ -314,6 +316,8 @@ def clear_pause(robot, quiet=False):
         return paused, err, angles
 
     paused, err, baseline = sample()
+    if quiet and err not in (0, 32, 33, 34):
+        raise RuntimeError(f"错误码 {describe_error(err)}，禁止自动清错。请先检查现场和设备")
     if not paused and err == 0:
         if not quiet:
             print("控制器未暂停且无错误码，没有发送停止、清错或恢复指令。", flush=True)
@@ -361,14 +365,14 @@ def clear_pause(robot, quiet=False):
     print("复位与清错完成，连续三次确认静止、暂停 0、错误码 0。", flush=True)
 
 
-def recover(port):
+def recover(port, automatic=False):
     from pymycobot import MyCobot280
     if not port or port not in [p.device for p in launcher.serial_ports()]:
         raise SystemExit("请刷新设备后重新选择机械臂串口。")
     check_stop()
     robot = MyCobot280(port,115200)
     try:
-        clear_pause(robot)
+        clear_pause(robot, quiet=automatic)
     except BaseException:
         if robot in active:
             with command_lock:

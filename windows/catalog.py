@@ -39,6 +39,10 @@ class Action:
 
     @property
     def devices(self):
+        if self.command == "inspect":
+            return "S"
+        if self.command == "observe":
+            return "R"
         if self.command in ("analyze","sample"):
             return ""
         if self.group == "08" and self.command == "probe":
@@ -55,13 +59,15 @@ class Action:
 
     @property
     def claw(self):
-        return self.key == "11" or (self.group in ("09","11") and self.moving)
+        return self.key == "11" or (self.group in ("09","11") and self.moving and self.command != "observe")
 
     def defaults(self):
         values = {f: FIELDS[f][1] for f in self.fields.split()}
         if "trials" in values:
-            values["trials"] = {"08":"12","09":"10","10":"5","11":"8"}[self.group]
-        if self.group == "11" and "offsets" in values:
+            values["trials"] = {"08":"12","09":"1","10":"5","11":"8"}[self.group]
+        if self.group == "09" and "speed" in values:
+            values["speed"] = "10"
+        if self.group in ("09","11") and "offsets" in values:
             values["offsets"] = "0"
         return values
 
@@ -118,5 +124,8 @@ ACTIONS = [
     Action("20","手动定位抓取","启动时夹爪张开。用点动按钮调整视角。X 将交给自动对中和抓取，夹爪随后会下降、闭合并提升。","manual","jog-step grasp-z obs-z speed"),
     Action("20","金桔抓取实验","自动对中、下降、合爪、提升、保持并放回。先核对抓取高度。","measure","offsets trials grasp-z obs-z speed"),
     Action("20","离线分析",ANALYSIS,"analyze"),
+    # Keep existing worker indices stable for consoles opened before the update.
+    Action("18","只读诊断与试算","读取电源、暂停、伺服、规划角和实测位姿，检查观察位逆解与限位。不会清错、解除暂停或驱动机械臂。","inspect","obs-z"),
+    Action("18","只到观察位","仅控制六轴到 X 220、Y 0 和设定高度。从零位出发，大臂会向前弯，腕部会大幅旋转。确认空载和线缆余量。保持目标位，不开相机、不动夹爪。","observe","obs-z speed"),
 ]
 

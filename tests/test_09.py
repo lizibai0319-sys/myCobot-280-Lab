@@ -14,6 +14,9 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(next(ROOT.glob("09_*"))))
 import offset_place as task
+import grip09
+import motion09
+import robot_link
 
 
 class Clock:
@@ -36,6 +39,9 @@ class Clock:
 OBS = [220., 0., 190., 180., 0., 45.]
 
 
+JOINTS = [16.74, -21.16, -72.88, 4.05, 0., -118.25]
+
+
 class Robot:
     def __init__(self, fault=""):
         self.pose = [45., -63., 420., -90., 0., -90.]
@@ -44,6 +50,49 @@ class Robot:
         self.target = None
         self.samples = 0
         self.grip = 100
+        self.fresh = 1
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+    def is_all_servo_enable(self):
+        return int(self.fault != "servo")
+
+    def is_free_mode(self):
+        return int(self.fault == "free")
+
+    def get_end_type(self):
+        return 0
+
+    def get_reference_frame(self):
+        return int(self.fault == "frame")
+
+    def get_angles(self):
+        return JOINTS.copy() if self.target and self.fault != "mismatch" else [0]*6
+
+    get_angles_plan = get_angles
+
+    def get_coords_plan(self):
+        return self.pose
+
+    def get_joint_min_angle(self, i):
+        return -50 if self.fault == "limit" else -160
+
+    def get_joint_max_angle(self, i):
+        return 160
+
+    def solve_inv_kinematics(self, target, current):
+        self.desired = target
+        return None if self.fault == "ik" else JOINTS.copy()
+
+    def angles_to_coords(self, joints):
+        return [0]*6 if self.fault == "fk" else self.desired.copy()
+
+    def send_angles(self, joints, speed):
+        assert joints == JOINTS
+        return self.send_coords(self.desired, speed, 0)
+
 
     def is_power_on(self):
         return 1
@@ -58,7 +107,11 @@ class Robot:
         return int(self.target is not None and (self.samples < 3 or self.fault == "moving"))
 
     def get_fresh_mode(self):
-        return 1
+        return self.fresh
+
+    def set_fresh_mode(self, value):
+        if self.fault != "mode":
+            self.fresh = value
 
     def get_coords(self):
         if self.target:
@@ -74,11 +127,12 @@ class Robot:
                     self.pose[0] += self.samples % 2
         return self.pose.copy()
 
-    def send_coords(self, coords, speed, mode, _async):
-        assert _async and not self.is_moving()
+    def send_coords(self, coords, speed, mode):
+        assert self.fresh == 0 and not self.is_moving()
         self.events.append(("move", coords, mode))
         self.target = coords
         self.samples = 0
+        return -1 if self.fault == "nack" else 1
 
     def get_gripper_value(self):
         return 255 if self.fault == "no_gripper" else self.grip
@@ -86,6 +140,8 @@ class Robot:
     def set_gripper_state(self, flag, speed):
         self.events.append(("grip", flag, self.pose[2]))
         self.grip = 100 if flag == 0 else (30 if self.pose[2] < 120 else 2)
+
+        return 1
 
     def stop(self):
         self.events.append(("stop",))
@@ -114,27 +170,58 @@ class Camera:
 
 
 class Test09(unittest.TestCase):
-    def test_sdk_writes_observation_once(self):
+    def test_sdk_no_replay(self):
         import struct
         from pymycobot import MyCobot280
-        from pymycobot.common import ProtocolCode
-        clock = Clock()
-        with patch("serial.Serial"), patch("time.sleep"), patch.object(task.common,"time",clock), \
-                patch.object(MyCobot280,"_write") as write, \
-                patch.object(MyCobot280,"_res",side_effect=AssertionError("unexpected sync exchange")):
-            mc = MyCobot280("SIMULATED",115200)
-            mc.get_coords = Mock(side_effect=lambda: OBS.copy() if write.called else [0]*6)
-            mc.is_moving = mc.is_paused = mc.get_error_information = lambda: 0
-            mc.is_power_on = mc.get_fresh_mode = lambda: 1
-            mc.get_gripper_value = lambda: 100
-            task.start_observation(mc,task.build_parser().parse_args(["probe","--speed","20"]))
-            write.assert_called_once()
-            frame = bytes(write.call_args.args[0])
-            self.assertEqual(frame[3],ProtocolCode.SEND_COORDS)
-            self.assertEqual(struct.unpack(">6hBB",frame[4:-1]),(2200,0,1900,18000,0,4500,20,0))
+        from pymycobot.common import ProtocolCode as P
+        with patch("serial.Serial"), patch("time.sleep"), patch.object(MyCobot280, "_write") as write:
+            mc = robot_link.connect_robot("SIMULATED", 115200)
+            for code, invoke in [
+                (P.SEND_ANGLES, lambda: mc.send_angles(JOINTS.copy(), 10)),
+                (P.SEND_COORDS, lambda: mc.send_coords(OBS.copy(), 10, 1)),
+                (P.SET_GRIPPER_STATE, lambda: mc.set_gripper_state(1, 35)),
+            ]:
+                for ack in (None, b"bad", bytes((254,254,3,code,0,250)), bytes((254,254,3,code,1,250))):
+                    mc._read = Mock(return_value=ack)
+                    write.reset_mock()
+                    if ack and ack[-2] == 1:
+                        self.assertEqual(invoke(), 1)
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            invoke()
+                    write.assert_called_once()
+                    frame = bytes(write.call_args.args[0])
+                    self.assertEqual(frame[3], code)
+                    if code == P.SEND_ANGLES:
+                        self.assertEqual(struct.unpack(">6hB",frame[4:-1]),tuple(int(x*100) for x in JOINTS)+(10,))
+                    if code == P.SEND_COORDS:
+                        self.assertEqual(struct.unpack(">6hBB",frame[4:-1]),(2200,0,1900,18000,0,4500,10,1))
+            mc.close()
+
+    def test_diagnose_without_writes(self):
+        for fault in ("", "servo", "free", "frame", "limit", "ik", "fk"):
+            self.assertEqual(self.exercise("inspect", fault), int(bool(fault)), self.logs)
+            self.assertEqual(self.events, [])
+            self.assertEqual(self.robot.fresh, 1)
+
+    def test_observe_without_gripper(self):
+        self.assertEqual(self.exercise("observe", "no_gripper"),0,self.logs)
+        self.assertEqual(self.events,[("move",OBS,0)])
+
+    def test_preflight(self):
+        for fault in ("servo","free","frame","limit","ik","fk","mode"):
+            self.assertEqual(self.exercise("measure",fault),1,self.logs)
+            self.assertEqual(self.events,[("stop",)])
+
+    def test_ack_but_no_displacement(self):
+        self.assertEqual(self.exercise("observe","stuck"),1,self.logs)
+        self.assertIn("3 秒未检测到位移",self.logs)
+        self.assertLess(self.clock.now,3.3)
+        self.assertEqual(self.events,[("move",OBS,0),("stop",)])
 
     def exercise(self, command, fault=""):
         robot, clock = Robot(fault), Clock()
+        self.robot, self.clock = robot, clock
         if fault == "already":
             robot.pose = OBS.copy()
         view = Mock(enabled=False)
@@ -149,15 +236,17 @@ class Test09(unittest.TestCase):
             return Camera(robot,clock)
 
         with tempfile.TemporaryDirectory() as td, patch.object(task,"time",clock), \
-                patch.object(task.common,"time",clock), patch.object(task.common,"connect_robot",return_value=robot), \
+                patch.object(task.common,"time",clock), patch.object(robot_link,"connect_robot",return_value=robot), \
+                patch.object(motion09,"time",clock), patch.object(grip09,"time",clock), \
                 patch.object(task.common,"open_camera",side_effect=open_camera), \
                 patch.object(task,"MeasureView",return_value=view), redirect_stdout(io.StringIO()) as output:
-            argv = [command, "--move-timeout","2"]
+            argv = [command, "--move-timeout","5"]
             path = Path(td)/"measure.csv"
             if command == "measure":
                 argv += ["--offsets","0","--trials","1","--csv",str(path)]
             args = task.build_parser().parse_args(argv)
-            rc = task.cmd_probe(args) if command=="probe" else task.cmd_measure(args)
+            rc = task.run_hardware(args)
+            self.assertTrue(robot.closed)
             self.logs = output.getvalue()
             self.events = robot.events
             self.rows = []
@@ -186,7 +275,7 @@ class Test09(unittest.TestCase):
 
     def test_observation_failure(self):
         for command in ("probe","measure"):
-            for fault in ("error","paused","moving","bad_read","stuck","drift","no_gripper"):
+            for fault in ("error","paused","moving","bad_read","stuck","drift","no_gripper","nack","mismatch"):
                 with self.subTest(command=command,fault=fault):
                     self.assertEqual(self.exercise(command,fault),1,self.logs)
                     expected = [] if fault=="no_gripper" else [("move",OBS,0)]
