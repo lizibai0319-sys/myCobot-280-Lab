@@ -1270,8 +1270,9 @@ def add_robot_args(parser):
     返回:
         无
     """
-    parser.add_argument("--port", default=robot_link.DEFAULT_PORT,
-                        help="串口，默认 %s；Windows 用 COM5 之类" % robot_link.DEFAULT_PORT)
+    port = robot_link.default_port()
+    parser.add_argument("--port", default=port,
+                        help="串口，默认 %s；Windows 用 COM5 之类" % port)
     parser.add_argument("--baud", type=int, default=robot_link.BAUD, help="波特率，默认 115200")
     parser.add_argument("--speed", type=int, default=10, help="机械臂速度 1~100，默认 10")
     parser.add_argument("--move-timeout", type=float, default=25.0, help="单次移动超时（秒）")

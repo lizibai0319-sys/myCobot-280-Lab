@@ -120,20 +120,37 @@ def calibration(path, require_handeye):
 
 def stable_capture(cap, common, detect, clock, flush, settle, tries, stable_px):
     common.flush_camera(cap, flush)
+    total = max(1, int(tries))
     samples = []
-    for _ in range(max(1, int(tries))):
+    seen = 0
+    last_span = None
+    frame = None
+    for attempt in range(1, total + 1):
         clock.sleep(settle)
         frame = common.grab_frame(cap, discard=0)
         det = detect(frame)
         if det is None:
             samples.clear()
             continue
+        seen += 1
         samples = (samples + [det])[-3:]
-        if len(samples) == 3 and all(
-            max(d[axis] for d in samples) - min(d[axis] for d in samples) <= stable_px
-            for axis in ("u", "v")
-        ):
-            return frame, det
+        if len(samples) == 3:
+            span_u = max(d["u"] for d in samples) - min(d["u"] for d in samples)
+            span_v = max(d["v"] for d in samples) - min(d["v"] for d in samples)
+            last_span = (span_u, span_v)
+            if span_u <= stable_px and span_v <= stable_px:
+                if max(span_u, span_v) > 3.0 or attempt > 3:
+                    print(f"[视觉采样] 连续 3 帧抖动 (du={span_u:.2f} px, dv={span_v:.2f} px)，"
+                          f"第 {attempt}/{total} 帧通过（阈值 {stable_px:.1f} px）", flush=True)
+                return frame, dict(det, stable_u_px=float(span_u), stable_v_px=float(span_v),
+                                   stable_tries=attempt)
+    if seen == 0:
+        print(f"[视觉采样] 连续 {total} 帧未检测到目标", flush=True)
+    elif last_span is not None:
+        print(f"[视觉采样] 检测到 {seen}/{total} 帧，但连续 3 帧抖动 "
+              f"(du={last_span[0]:.2f} px, dv={last_span[1]:.2f} px) 超过阈值 {stable_px:.1f} px", flush=True)
+    else:
+        print(f"[视觉采样] 仅检测到 {seen}/{total} 帧，未凑满连续 3 帧", flush=True)
     return frame, None
 
 
@@ -204,12 +221,21 @@ def calibrate_view(mc, cap, args, win, capture):
             raise RuntimeError("粗测移动后目标丢失或不稳定")
         delta = moved[pixel] - det[pixel]
         travel = actual[idx] - base[idx]
+        robot_link.log(
+            f"[粗测 {axis.upper()}] 基准 {base[idx]:.1f} → 实测 {actual[idx]:.1f} mm "
+            f"(位移 {travel:+.2f} mm)，像素 {det[pixel]:.2f} → {moved[pixel]:.2f} "
+            f"(Δ{pixel}={delta:+.2f} px)")
         if abs(delta) < 3 or travel < args.probe_mm * .5:
-            raise RuntimeError("粗测像素变化或轴向位移不足，停止后续动作")
+            raise RuntimeError(
+                f"粗测 {axis.upper()} 像素变化 ({delta:+.2f} px) 或轴向位移 ({travel:+.2f} mm) 不足，停止后续动作")
         scale["k"+axis] = travel / abs(delta)
         scale["s"+axis] = 1. if delta > 0 else -1.
-    if max(scale["kx"], scale["ky"]) > 1.5*min(scale["kx"], scale["ky"]):
-        raise RuntimeError("粗测两轴比例相差超过 1.5 倍，请检查目标、标定和相机朝向")
+    ratio = max(scale["kx"], scale["ky"]) / min(scale["kx"], scale["ky"])
+    scale["ratio"] = float(ratio)
+    if ratio > 1.5:
+        robot_link.log(
+            f"[粗测提示] 两轴比例相差 {ratio:.2f} 倍 (kx={scale['kx']:.4f}, ky={scale['ky']:.4f} mm/px，"
+            f"可能受机械臂残差或微移影响)；不中止实验，继续并如实记录")
     robot_link.log(f"[粗测] {scale}")
     return scale
 

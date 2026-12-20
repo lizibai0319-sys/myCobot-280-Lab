@@ -58,7 +58,7 @@ def run(case):
             }[code]])
         return bytes([254, 254, len(body) + 2, code]) + body + b"\xfa"
 
-    with patch("serial.Serial"), patch.object(MyCobot280, "_write", write), \
+    with patch("serial.Serial") as serial_ctor, patch.object(MyCobot280, "_write", write), \
             patch.object(MyCobot280, "_read", read), \
             patch.object(worker.launcher, "serial_ports", return_value=[SimpleNamespace(device="TEST")]), \
             patch.object(worker.launcher, "camera_devices", side_effect=AssertionError("camera opened")):
@@ -67,6 +67,7 @@ def run(case):
             worker.run(action, action.defaults(), "TEST", None, False)
         except SystemExit as exc:
             rc = exc.code
+    assert serial_ctor.called and serial_ctor.return_value.port == "TEST", serial_ctor.return_value.port
     codes = [frame[3] for frame in frames]
     assert codes.count(P.SEND_ANGLES) == int(command != "inspect"), codes
     assert codes.count(P.SET_FRESH_MODE) == int(command != "inspect")

@@ -45,7 +45,8 @@ def connect(device=DEVICE, baud=BAUD):
     # 未装夹爪时实机返回 255，机械臂本身的错误码仍可能是 0。
     for _ in range(3):
         value = mc.get_gripper_value()
-        if type(value) is int and 0 <= value <= 100:
+        # 张开极限实机会偶发过冲到 101–105；255 才是未接夹爪。
+        if type(value) is int and 0 <= value <= 105:
             print(f"[夹爪] 初始读数 {value}", flush=True)
             break
         time.sleep(0.15)

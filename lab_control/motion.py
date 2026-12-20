@@ -2,7 +2,7 @@
 import math
 import time
 
-from .robot_link import check_ready, log, motion_state, read_coords, vector
+from .robot_link import check_ready, log, motion_state, read_coords, read_value, read_vector, vector
 
 
 # Only for camera-guided sampling. Does not apply to a descent or authorize a grasp.
@@ -19,16 +19,17 @@ def pose_error(actual, target):
 
 def observation_angles(mc, target):
     """Use current angles as the seed. Never substitute a cached robot-specific joint pose."""
-    current = vector(mc.get_angles(), "当前关节角")
+    current = read_vector(mc.get_angles, "当前关节角")
     started = time.monotonic()
-    angles = vector(mc.solve_inv_kinematics(target, current), "关节逆解")
+    angles = read_vector(lambda: mc.solve_inv_kinematics(target, current), "关节逆解")
     log(f"[关节逆解] {time.monotonic()-started:.3f}s，六轴 {angles}")
     for i, angle in enumerate(angles, 1):
-        lo, hi = mc.get_joint_min_angle(i), mc.get_joint_max_angle(i)
+        lo = read_value(lambda: mc.get_joint_min_angle(i), f"J{i} 下限")
+        hi = read_value(lambda: mc.get_joint_max_angle(i), f"J{i} 上限")
         if not (type(lo) in (int, float) and type(hi) in (int, float) and
                 -180 <= lo < 0 < hi <= 180 and lo <= angle <= hi):
             raise RuntimeError(f"J{i} 目标 {angle}° 或限位 [{lo}, {hi}] 无效")
-    predicted = vector(mc.angles_to_coords(angles), "关节正解")
+    predicted = read_vector(lambda: mc.angles_to_coords(angles), "关节正解")
     pos, ang = pose_error(predicted, target)
     if pos > 1.0 or ang > 1.0:
         raise RuntimeError(f"关节正解不匹配：{predicted}，未发送目标")
@@ -121,11 +122,11 @@ def wait_arrival(mc, target, initial, joints, sent, deadline, settle, pos_tol, a
             if stationary_step:
                 if now - started < 1.0:
                     continue
-                if mc.is_in_position(target, 1) != 1 or motion_state(mc) or time.monotonic() >= deadline:
+                if read_value(lambda: mc.is_in_position(target, 1), "到位查询") != 1 or motion_state(mc) or time.monotonic() >= deadline:
                     raise RuntimeError("视觉微调无可测位移，控制器未确认到位，停止且不重发")
                 log(f"[{label}] 控制器确认微调结束，未测到显著位移，复拍后判定，不重发")
             if joints is not None:
-                measured = vector(mc.get_angles(), "实测关节角")
+                measured = read_vector(mc.get_angles, "实测关节角")
                 if max(abs(a - b) for a, b in zip(measured, joints)) > 3.0:
                     raise RuntimeError(f"关节回读与逆解不一致：{measured}")
                 if motion_state(mc) or time.monotonic() >= deadline:
@@ -152,7 +153,7 @@ def move_coords(mc, target, speed, mode, timeout, pos_tol, ang_tol, settle, labe
         sent = math.dist(initial[:2], target[:2]) > pos_tol or abs(initial[2]-target[2]) > 3.0 or ang > ang_tol
     joints = observation_angles(mc, target) if sent and mode == 0 else None
     if sent:
-        if mc.get_fresh_mode() != 0 or motion_state(mc) or time.monotonic() >= deadline:
+        if read_value(mc.get_fresh_mode, "刷新模式") != 0 or motion_state(mc) or time.monotonic() >= deadline:
             raise RuntimeError("未确认静止和插补模式或准备超时，未发送目标")
         log(f"[{label}] 目标 {target}，速度 {speed}，{'关节' if joints else '直线'}")
         ack = mc.send_angles(joints, speed) if joints else mc.send_coords(target, speed, 1)

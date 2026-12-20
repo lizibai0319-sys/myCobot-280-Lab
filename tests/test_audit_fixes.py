@@ -141,6 +141,25 @@ class TestAuditFixes(unittest.TestCase):
                 robot_link.motion_state(mc_fault)
         self.assertEqual(mc_fault.is_paused.call_count, 1)
 
+        mc_burst = Mock()
+        mc_burst.is_power_on.side_effect = [-1, -1, 1]
+        mc_burst.is_paused.side_effect = [-1, -1, 0]
+        mc_burst.is_moving.return_value = 0
+        mc_burst.get_error_information.return_value = 0
+        with patch.object(robot_link, "time", clock), redirect_stdout(io.StringIO()):
+            self.assertEqual(robot_link.motion_state(mc_burst), 0)
+        self.assertEqual(mc_burst.is_power_on.call_count, 3)
+
+        mc_ang = Mock()
+        mc_ang.is_power_on.return_value = 1
+        mc_ang.is_moving.return_value = 0
+        mc_ang.is_paused.return_value = 0
+        mc_ang.get_error_information.return_value = 0
+        mc_ang.get_angles.side_effect = [-1, [0.0] * 6]
+        with patch.object(robot_link, "time", clock), redirect_stdout(io.StringIO()):
+            robot_link.recover_stationary(mc_ang, quiet=True)
+        self.assertEqual(mc_ang.get_angles.call_count, 2)
+
     def test_gripper_retries_transient_and_waits_to_open(self):
         clock = Clock()
         mc = Mock()
@@ -153,6 +172,71 @@ class TestAuditFixes(unittest.TestCase):
         with patch.object(gripper, "time", clock):
             self.assertIsNone(gripper.read_gripper(mc_none, retries=3))
         self.assertEqual(mc_none.get_gripper_value.call_count, 1)
+
+        mc_over = Mock()
+        mc_over.get_gripper_value.return_value = 101
+        with patch.object(gripper, "time", clock):
+            self.assertEqual(gripper.read_gripper(mc_over, retries=1), 101.0)
+
+        mc_ready = Mock()
+        mc_ready.is_power_on.return_value = 1
+        mc_ready.is_paused.return_value = 0
+        mc_ready.is_moving.return_value = 0
+        mc_ready.get_error_information.return_value = 0
+        mc_ready.is_all_servo_enable.side_effect = [-1, 1, 1]
+        mc_ready.is_free_mode.side_effect = [-1, 0]
+        mc_ready.get_end_type.return_value = 0
+        mc_ready.get_reference_frame.return_value = 0
+        with patch.object(robot_link, "time", clock), redirect_stdout(io.StringIO()):
+            robot_link.check_ready(mc_ready)
+        self.assertEqual(mc_ready.is_all_servo_enable.call_count, 3)
+        self.assertEqual(mc_ready.is_free_mode.call_count, 2)
+
+        mc_servo_off = Mock()
+        mc_servo_off.is_power_on.return_value = 1
+        mc_servo_off.is_paused.return_value = 0
+        mc_servo_off.is_moving.return_value = 0
+        mc_servo_off.get_error_information.return_value = 0
+        mc_servo_off.is_all_servo_enable.return_value = 0
+        mc_servo_off.is_servo_enable.side_effect = lambda i: 0 if i == 4 else 1
+        mc_servo_off.get_servo_temps.return_value = [29, 34, 30, 46, 34, 34]
+        with patch.object(robot_link, "time", clock), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "J4=0"):
+                robot_link.check_ready(mc_servo_off)
+        self.assertEqual(mc_servo_off.is_all_servo_enable.call_count, 4)
+
+        mc_servo_glitch = Mock()
+        mc_servo_glitch.is_power_on.return_value = 1
+        mc_servo_glitch.is_paused.return_value = 0
+        mc_servo_glitch.is_moving.return_value = 0
+        mc_servo_glitch.get_error_information.return_value = 0
+        mc_servo_glitch.is_all_servo_enable.side_effect = [0, 1, 1]
+        mc_servo_glitch.is_free_mode.return_value = 0
+        mc_servo_glitch.get_end_type.return_value = 0
+        mc_servo_glitch.get_reference_frame.return_value = 0
+        with patch.object(robot_link, "time", clock), redirect_stdout(io.StringIO()):
+            robot_link.check_ready(mc_servo_glitch)
+        self.assertEqual(mc_servo_glitch.is_all_servo_enable.call_count, 3)
+
+        mc_obs = Mock()
+        mc_obs.get_angles.side_effect = [-1, [0.0] * 6]
+        mc_obs.solve_inv_kinematics.side_effect = [-1, [16.74, -21.16, -72.88, 4.05, 0.0, -118.25]]
+        mc_obs.get_joint_min_angle.return_value = -160
+        mc_obs.get_joint_max_angle.return_value = 160
+        mc_obs.angles_to_coords.return_value = [220.0, 0.0, 190.0, 180.0, 0.0, 45.0]
+        with patch.object(robot_link, "time", clock), redirect_stdout(io.StringIO()):
+            sol = motion.observation_angles(mc_obs, [220.0, 0.0, 190.0, 180.0, 0.0, 45.0])
+        self.assertEqual(len(sol), 6)
+        self.assertEqual(mc_obs.get_angles.call_count, 2)
+        self.assertEqual(mc_obs.solve_inv_kinematics.call_count, 2)
+
+        mc_no_ik = Mock()
+        mc_no_ik.get_angles.return_value = [0.0] * 6
+        mc_no_ik.solve_inv_kinematics.return_value = "No solution for conversion"
+        with patch.object(robot_link, "time", clock), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "No solution"):
+                motion.observation_angles(mc_no_ik, [999.0, 0.0, 190.0, 180.0, 0.0, 45.0])
+        self.assertEqual(mc_no_ik.solve_inv_kinematics.call_count, 1)
 
     def test_startup_scripts_never_stop_or_clear_errors(self):
         import importlib

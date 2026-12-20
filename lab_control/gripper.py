@@ -3,6 +3,9 @@ import math
 import time
 from .robot_link import check_ready, log
 
+# 自适应夹爪完全张开时实机会偶发过冲到 101–105；未接夹爪固定为 255，通信异常为 -1。
+GRIPPER_MAX_VALID = 105
+
 
 def read_gripper(mc, retries=1, delay=0.12):
     """
@@ -31,7 +34,7 @@ def read_gripper(mc, retries=1, delay=0.12):
             v = float(v)
         except (TypeError, ValueError):
             return None
-        if not math.isfinite(v) or v < 0 or v > 100:
+        if not math.isfinite(v) or v < 0 or v > GRIPPER_MAX_VALID:
             return None
         return v
     return None

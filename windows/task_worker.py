@@ -266,9 +266,10 @@ def install_bridge(action):
                 if not isinstance(angles,list) or len(angles)!=6 or robot.get_error_information()!=0:
                     raise RuntimeError("机械臂角度或错误状态异常，请先运行 01 诊断。")
                 if action.claw:
+                    from lab_control.gripper import GRIPPER_MAX_VALID
                     for attempt in range(3):
                         val = robot.get_gripper_value()
-                        if type(val) is int and 0 <= val <= 100:
+                        if type(val) is int and 0 <= val <= GRIPPER_MAX_VALID:
                             break
                         if attempt < 2:
                             time.sleep(.12)
@@ -352,6 +353,8 @@ def run(action, params, port, camera, simulation):
         if port not in [p.device for p in launcher.serial_ports()]:
             raise RuntimeError("串口不存在，请刷新设备并重新选择。")
         os.environ["MYCOBOT_PORT"] = port
+        if action.group >= "08":
+            args.extend(["--port", port])
     if not simulation and "C" in action.devices:
         if not any([c.index,c.name,c.path]==camera for c in launcher.camera_devices()):
             raise RuntimeError("相机列表已变化，请刷新后重新选择。")

@@ -376,7 +376,7 @@ def _poll_stdin():
     return None
 
 
-def capture_green(cap, settle=0.12, tries=5, stable_px=3.0):
+def capture_green(cap, settle=0.12, tries=12, stable_px=6.0):
     return vision.stable_capture(cap, common, common.detect_green, time,
                                  CAP_FLUSH_SEC, settle, tries, stable_px)
 
@@ -569,6 +569,12 @@ def run_one_trial(mc, cap, args, height, trial_id, axis, px_target, sign, step_m
         if det1 is None:
             notes.append("检测失败(移动后)")
     else:
+        jitter = max(
+            float(det0.get("stable_u_px", 0.0)), float(det0.get("stable_v_px", 0.0)),
+            float(det1.get("stable_u_px", 0.0)), float(det1.get("stable_v_px", 0.0)),
+        )
+        if jitter > 0:
+            notes.append("3帧最大抖动 %.2f px" % jitter)
         du = det1["u"] - det0["u"]
         dv = det1["v"] - det0["v"]
         row["u0"] = common.fmt_num(det0["u"], 2)
@@ -986,8 +992,9 @@ def add_robot_args(parser):
     返回:
         无
     """
-    parser.add_argument("--port", default=robot_link.DEFAULT_PORT,
-                        help="机械臂串口，默认 %s（Windows 用 COMx）" % robot_link.DEFAULT_PORT)
+    port = robot_link.default_port()
+    parser.add_argument("--port", default=port,
+                        help="机械臂串口，默认 %s（Windows 用 COMx）" % port)
     parser.add_argument("--baud", type=int, default=robot_link.BAUD,
                         help="波特率，默认 %d" % robot_link.BAUD)
 

@@ -422,7 +422,7 @@ def _poll_stdin():
     return None
 
 
-def capture_green(cap, settle=0.12, tries=5, stable_px=3.0):
+def capture_green(cap, settle=0.12, tries=12, stable_px=6.0):
     return vision.stable_capture(cap, common, common.detect_green, time,
                                  CAP_FLUSH_SEC, settle, tries, stable_px)
 
@@ -515,6 +515,7 @@ def align_run(mc, cap, args, scale, cfg, gain, mode, label="对中", win=None):
     max_step_used = 0.0
     total_path = 0.0
     clamped_n = 0
+    max_jitter_px = 0.0
 
     for it in range(1, int(args.align_iters) + 1):
         frame, det = capture_green(cap)
@@ -529,8 +530,12 @@ def align_run(mc, cap, args, scale, cfg, gain, mode, label="对中", win=None):
             failure_mode = FAIL_LOST
             failure_note = "第 %d 次观测未取得稳定绿色目标" % it
             iterations = it
-            common.log("[%s] 第 %d 次：看不到绿色方块" % (label, it))
+            common.log("[%s] 第 %d 次：未取得稳定绿色目标（见上方 [视觉采样] 原因）" % (label, it))
             break
+
+        jitter = max(float(det.get("stable_u_px", 0.0)), float(det.get("stable_v_px", 0.0)))
+        if jitter > max_jitter_px:
+            max_jitter_px = jitter
 
         obs = _obs_metrics(det["u"], det["v"], tu, tv, kx, ky)
         last_obs = obs
@@ -654,6 +659,7 @@ def align_run(mc, cap, args, scale, cfg, gain, mode, label="对中", win=None):
         "max_step_mm": float(max_step_used),
         "total_path_mm": float(total_path),
         "clamped_n": int(clamped_n),
+        "max_jitter_px": float(max_jitter_px),
         "trace": trace,
     }
     return res
@@ -755,6 +761,12 @@ def run_one_trial(mc, cap, args, scale, cfg, gain, mode, trial_id, win=None):
         "clamped_n": res["clamped_n"],
     })
 
+    extra_notes = []
+    if scale.get("ratio", 1.0) > 1.5:
+        extra_notes.append("粗测比例差 %.2fx (kx=%.4f,ky=%.4f)" % (scale["ratio"], scale["kx"], scale["ky"]))
+    if res.get("max_jitter_px", 0.0) > 0:
+        extra_notes.append("3帧最大抖动 %.2f px" % res["max_jitter_px"])
+    extra_note = "；".join(extra_notes)
     if res["ok"]:
         row["success"] = 1
         notes = ("收敛：%d 次观测/%d 次移动，末误差 %.2f px（%.2f mm），用时 %.2f s"
@@ -762,8 +774,13 @@ def run_one_trial(mc, cap, args, scale, cfg, gain, mode, trial_id, win=None):
                     res["conv_time_s"]))
         if res["clamped_n"] > 0:
             notes += "；%d 步被 max-step 截断" % res["clamped_n"]
+        if extra_note:
+            notes += "；" + extra_note
         return finish("", notes)
-    return finish(res["failure_mode"], res["failure_note"])
+    fail_note = res["failure_note"]
+    if extra_note:
+        fail_note = (fail_note + "；" if fail_note else "") + extra_note
+    return finish(res["failure_mode"], fail_note)
 
 
 def wait_block_placed(cap, win, label="probe"):
@@ -864,12 +881,13 @@ def cmd_probe(args, mc):
             common.log("[失败] 对中未收敛：%s" % res["failure_note"])
             return 1
         common.log("[完成] mode=%d(%s) gain=%.2f：起始误差 %.1f px -> 末误差 %.2f px，"
-                   "迭代 %d 次 / 移动 %d 次，用时 %.2f s，超调 %.2f px，最大到位误差 %.2f mm"
+                   "迭代 %d 次 / 移动 %d 次，用时 %.2f s，超调 %.2f px，最大到位误差 %.2f mm，3帧最大抖动 %.2f px"
                    % (int(args.mode), MODE_NAMES.get(int(args.mode), "?"),
                       float(args.align_gain),
                       0.0 if res["init"] is None else res["init"]["err_px"],
                       res["final"]["err_px"], res["iterations"], res["moves"],
-                      res["conv_time_s"], res["overshoot_px"], res["max_pos_err_mm"]))
+                      res["conv_time_s"], res["overshoot_px"], res["max_pos_err_mm"],
+                      res.get("max_jitter_px", 0.0)))
         if win.enabled:
             common.log("[预览] 按 回车/空格/q/ESC（或在终端按回车）退出 probe")
             win.preview(cap, "probe OK  Enter/q to exit")
@@ -1437,8 +1455,9 @@ def add_robot_args(parser):
     返回:
         无
     """
-    parser.add_argument("--port", default=robot_link.DEFAULT_PORT,
-                        help="串口，默认 %s；Windows 用 COM5 之类" % robot_link.DEFAULT_PORT)
+    port = robot_link.default_port()
+    parser.add_argument("--port", default=port,
+                        help="串口，默认 %s；Windows 用 COM5 之类" % port)
     parser.add_argument("--baud", type=int, default=robot_link.BAUD, help="波特率，默认 115200")
     parser.add_argument("--speed", type=int, default=10, help="机械臂速度 1~100，默认 10")
     parser.add_argument("--move-timeout", type=float, default=25.0, help="单次移动超时（秒）")

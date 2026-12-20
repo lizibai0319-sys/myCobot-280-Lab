@@ -72,8 +72,35 @@ class Tests(unittest.TestCase):
         for seq, stable in [([100,180,250,120,341],False),([None,None,340,341,342],True)]:
             common=Mock()
             common.grab_frame.side_effect=seq
-            _,det=vision.stable_capture(None,common,lambda x: dict(u=x,v=269) if x else None,clock,0,.1,5,3)
+            buf=io.StringIO()
+            with redirect_stdout(buf):
+                _,det=vision.stable_capture(None,common,lambda x: dict(u=x,v=269) if x else None,clock,0,.1,5,3)
             self.assertEqual(det is not None,stable)
+            if not stable:
+                self.assertIn("抖动",buf.getvalue())
+            else:
+                self.assertEqual(det["stable_u_px"],2.0)
+                self.assertEqual(det["stable_tries"],5)
+        common=Mock()
+        common.grab_frame.side_effect=[300,305,310,340,343,345]
+        with redirect_stdout(io.StringIO()):
+            _,det=vision.stable_capture(None,common,lambda x: dict(u=x,v=269),clock,0,.1,12,6.0)
+        self.assertIsNotNone(det)
+        self.assertEqual(det["stable_u_px"],5.0)
+        self.assertEqual(det["stable_tries"],6)
+        from types import SimpleNamespace
+        args=SimpleNamespace(base_x=220.0,base_y=0.0,obs_z=190.0,rx=180.0,ry=0.0,rz=45.0,probe_mm=8.0)
+        poses=iter([[228.0,0.0,190.0,180.0,0.0,45.0],[220.0,0.0,190.0,180.0,0.0,45.0],
+                    [220.0,8.0,190.0,180.0,0.0,45.0],[220.0,0.0,190.0,180.0,0.0,45.0]])
+        dets=iter([(None,dict(u=300.0,v=250.0)),(None,dict(u=300.0,v=270.0)),
+                   (None,dict(u=300.0,v=250.0)),(None,dict(u=340.0,v=250.0))])
+        buf=io.StringIO()
+        with patch.object(motion,"verify_observation",side_effect=[[220.0,0.0,190.0,180.0,0.0,45.0],[220.0,0.0,190.0,180.0,0.0,45.0]]), \
+                patch.object(motion,"move_to",side_effect=lambda *a,**k: next(poses)), \
+                redirect_stdout(buf):
+            scale=vision.calibrate_view(Mock(),None,args,None,lambda cap: next(dets))
+        self.assertAlmostEqual(scale["ratio"],2.0)
+        self.assertIn("不中止实验",buf.getvalue())
         r=Mock()
         with patch.object(gripper,"time",clock):
             r.get_gripper_value.side_effect=[84,83,68,50,28,2,2,2,2]
