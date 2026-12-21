@@ -8,6 +8,12 @@ A desktop workspace for **myCobot 280 M5** robotics and computer vision experime
 
 The console and experiment prompts are in **Simplified Chinese**. Each download includes an English guide with the matching Chinese button labels and a Chinese quick start.
 
+## 08–10 论文资料下载
+
+**[下载论文与图表学生分发包（ZIP，约 1.6 MB）](https://github.com/lizibai0319-sys/myCobot-280-Lab/releases/download/paper-kit-08-10/paper-kit-08-10.zip)**　·　[查看分发说明](https://github.com/lizibai0319-sys/myCobot-280-Lab/releases/tag/paper-kit-08-10)
+
+解压后按项目编号打开论文框架。每个项目附实机拍摄清单、AI 分析提示词、3 张历史数据图和 1 份 Excel 透视工作簿。请保留同级的「图表」文件夹。
+
 ## Download
 
 Choose **one ZIP** for your computer. Each release includes its own Python runtime and offline dependencies. The GitHub **Code → Download ZIP** option contains source files only.
